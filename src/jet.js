@@ -887,19 +887,19 @@ export function createJet(THREE, textures = {}, config = null) {
     envMapIntensity: 1.45
   }));
 
-  // Iridescent clearcoat teardrop canopy (warm gold/cyan fighter glint!)
+  // Reflective warm dark-gold bubble canopy matching concept render
   const canopyMat = trackMat(new THREE.MeshPhysicalNodeMaterial({
-    color: colorCfg.JET_CANOPY_TINT,
-    metalness: 0.24,
-    roughness: 0.03,
+    color: 0x2f281d,
+    metalness: 0.34,
+    roughness: 0.025,
     clearcoat: 1.0,
     clearcoatRoughness: 0.02,
-    iridescence: 0.72,
-    iridescenceIOR: 1.38,
-    iridescenceThicknessRange: [180, 460],
+    iridescence: 0.78,
+    iridescenceIOR: 1.42,
+    iridescenceThicknessRange: [210, 480],
     transparent: true,
-    opacity: 0.64,
-    envMapIntensity: 2.2
+    opacity: 0.72,
+    envMapIntensity: 2.5
   }));
 
   const hudGlassMat = trackMat(new THREE.MeshBasicNodeMaterial({
@@ -912,16 +912,16 @@ export function createJet(THREE, textures = {}, config = null) {
   }));
 
   const afterburnerCoreMat = trackMat(new THREE.MeshBasicNodeMaterial({
-    color: colorCfg.JET_EXHAUST_CORE,
+    color: 0xfff5cc,
     transparent: true,
-    opacity: 0.92,
+    opacity: 0.96,
     blending: THREE.AdditiveBlending
   }));
 
   const afterburnerRimMat = trackMat(new THREE.MeshBasicNodeMaterial({
-    color: colorCfg.JET_EXHAUST_OUTER,
+    color: 0xff922e,
     transparent: true,
-    opacity: 0.78,
+    opacity: 0.88,
     blending: THREE.AdditiveBlending
   }));
 
@@ -1350,16 +1350,16 @@ export function createJet(THREE, textures = {}, config = null) {
   const rimRingGeo = trackGeo(new THREE.TorusGeometry(0.31, 0.024, 8, 22));
   const petalGeo = trackGeo(new THREE.BoxGeometry(0.17, 0.034, 0.46));
 
-  const outerPlumeGeo = trackGeo(new THREE.CylinderGeometry(0.055, 0.32, 3.25, 16, 12, true));
+  const outerPlumeGeo = trackGeo(new THREE.CylinderGeometry(0.06, 0.34, 4.1, 16, 12, true));
   outerPlumeGeo.rotateX(Math.PI / 2);
-  outerPlumeGeo.translate(0, 0, 1.625);
+  outerPlumeGeo.translate(0, 0, 2.05);
 
-  const innerPlumeGeo = trackGeo(new THREE.CylinderGeometry(0.02, 0.20, 1.95, 14, 10, true));
+  const innerPlumeGeo = trackGeo(new THREE.CylinderGeometry(0.025, 0.22, 2.45, 14, 10, true));
   innerPlumeGeo.rotateX(Math.PI / 2);
-  innerPlumeGeo.translate(0, 0, 0.975);
+  innerPlumeGeo.translate(0, 0, 1.225);
 
-  const outerPlumeMat = trackMat(createExhaustNodeMaterial(THREE, colorCfg.JET_EXHAUST_CORE, colorCfg.JET_EXHAUST_OUTER));
-  const innerPlumeMat = trackMat(createExhaustNodeMaterial(THREE, 0xeefcff, colorCfg.JET_EXHAUST_CORE));
+  const outerPlumeMat = trackMat(createExhaustNodeMaterial(THREE, 0x74d8ff, 0x3a6cff));
+  const innerPlumeMat = trackMat(createExhaustNodeMaterial(THREE, 0xfff8de, 0x62e2ff));
 
   const plumeMeshes = [];
   const nozzleMarkers = [];

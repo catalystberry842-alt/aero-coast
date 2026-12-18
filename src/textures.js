@@ -1040,6 +1040,259 @@ export function createEnvMap(renderer, THREE) {
 }
 
 /**
+ * Procedural Mediterranean stucco villa facade with dark-green shuttered windows,
+ * stone quoins, arched doorway, and weathered cornice shadow band.
+ */
+function buildVillaFacadeMap(THREE) {
+  const size = 256;
+  const canvas = makeCanvas(size, size);
+  const ctx = canvas.getContext('2d');
+
+  // Warm cream stucco base with subtle plaster variation
+  ctx.fillStyle = '#efe5d2';
+  ctx.fillRect(0, 0, size, size);
+  const rand = mulberry32(7319);
+  for (let i = 0; i < 600; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    const r = 4 + rand() * 14;
+    ctx.fillStyle = rand() > 0.5 ? 'rgba(255,250,240,0.14)' : 'rgba(176,154,122,0.11)';
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Subtle lower stone plinth & eaves shadow cornice
+  ctx.fillStyle = 'rgba(130, 114, 92, 0.42)';
+  ctx.fillRect(0, size - 26, size, 26);
+  ctx.fillStyle = 'rgba(92, 74, 54, 0.34)';
+  ctx.fillRect(0, 0, size, 12);
+
+  // Thin floor string-course molding
+  ctx.fillStyle = 'rgba(255, 248, 235, 0.55)';
+  ctx.fillRect(0, 124, size, 5);
+  ctx.fillStyle = 'rgba(135, 118, 95, 0.25)';
+  ctx.fillRect(0, 129, size, 4);
+
+  // Two rows of Mediterranean windows with dark-olive shutters
+  const drawWindow = (cx, cy, w, h, withBalcony = false) => {
+    const x = cx - w / 2;
+    const y = cy - h / 2;
+    // Soft stone lintel + sill
+    ctx.fillStyle = '#cfc2ab';
+    ctx.fillRect(x - 4, y - 5, w + 8, 5);
+    ctx.fillRect(x - 5, y + h, w + 10, 5);
+    // Dark olive shutters flanking window
+    ctx.fillStyle = '#2d4536';
+    ctx.fillRect(x - 9, y + 1, 8, h - 1);
+    ctx.fillRect(x + w + 1, y + 1, 8, h - 1);
+    // Deep recessed glass panes
+    ctx.fillStyle = '#1b262e';
+    ctx.fillRect(x, y, w, h);
+    ctx.fillStyle = 'rgba(140, 175, 200, 0.22)';
+    ctx.fillRect(x + 2, y + 2, w * 0.42, h * 0.44);
+    // Window mullion cross
+    ctx.fillStyle = '#dcd4c6';
+    ctx.fillRect(cx - 1, y, 2, h);
+    ctx.fillRect(x, cy - 1, w, 2);
+
+    if (withBalcony) {
+      ctx.fillStyle = '#2b2f33';
+      ctx.fillRect(x - 6, y + h - 8, w + 12, 2);
+      ctx.fillRect(x - 6, y + h + 1, w + 12, 2);
+      for (let bx = x - 5; bx <= x + w + 5; bx += 6) {
+        ctx.fillRect(bx, y + h - 8, 1.5, 10);
+      }
+    }
+  };
+
+  for (let row = 0; row < 2; row++) {
+    const wy = row === 0 ? 64 : 176;
+    for (let col = 0; col < 3; col++) {
+      const wx = 44 + col * 84;
+      if (row === 1 && col === 1) {
+        // Arched wooden doorway at ground center
+        const dw = 28;
+        const dh = 54;
+        const dx = wx - dw / 2;
+        const dy = size - dh - 4;
+        ctx.fillStyle = '#bdb09a';
+        ctx.fillRect(dx - 5, dy - 4, dw + 10, dh + 6);
+        ctx.fillStyle = '#3d2c22';
+        ctx.beginPath();
+        ctx.arc(wx, dy + 14, dw / 2, Math.PI, 0);
+        ctx.lineTo(dx + dw, dy + dh);
+        ctx.lineTo(dx, dy + dh);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        drawWindow(wx, wy, 22, 38, row === 0);
+      }
+    }
+  }
+
+  return configureTexture(THREE, canvas, { srgb: true, repeat: true, anisotropy: 4 });
+}
+
+/**
+ * Procedural Mediterranean terracotta barrel-tile roof texture.
+ */
+function buildTerracottaRoofMap(THREE) {
+  const size = 256;
+  const canvas = makeCanvas(size, size);
+  const ctx = canvas.getContext('2d');
+  const rand = mulberry32(9911);
+
+  ctx.fillStyle = '#a85334';
+  ctx.fillRect(0, 0, size, size);
+
+  const cols = 16;
+  const rows = 12;
+  const cw = size / cols;
+  const rh = size / rows;
+
+  for (let r = 0; r < rows; r++) {
+    for (let c = 0; c < cols; c++) {
+      const shade = rand();
+      const red = Math.round(156 + shade * 42);
+      const green = Math.round(70 + shade * 28);
+      const blue = Math.round(44 + shade * 18);
+      const x = c * cw;
+      const y = r * rh;
+
+      const grad = ctx.createLinearGradient(x, y, x + cw, y);
+      grad.addColorStop(0.0, `rgb(${Math.round(red * 0.65)},${Math.round(green * 0.65)},${Math.round(blue * 0.65)})`);
+      grad.addColorStop(0.45, `rgb(${red},${green},${blue})`);
+      grad.addColorStop(0.85, `rgb(${Math.min(255, Math.round(red * 1.1))},${Math.min(255, Math.round(green * 1.08))},${blue})`);
+      grad.addColorStop(1.0, `rgb(${Math.round(red * 0.58)},${Math.round(green * 0.58)},${Math.round(blue * 0.58)})`);
+      ctx.fillStyle = grad;
+      ctx.fillRect(x, y, cw, rh);
+
+      ctx.fillStyle = 'rgba(42, 18, 12, 0.34)';
+      ctx.fillRect(x, y + rh - 2.2, cw, 2.2);
+    }
+  }
+
+  return configureTexture(THREE, canvas, { srgb: true, repeat: true, anisotropy: 4 });
+}
+
+/**
+ * Iconic red-and-white horizontal striped coastal lighthouse masonry texture.
+ */
+function buildLighthouseStripeMap(THREE) {
+  const size = 256;
+  const canvas = makeCanvas(size, size);
+  const ctx = canvas.getContext('2d');
+  const rand = mulberry32(5543);
+
+  const bands = 6;
+  const bh = size / bands;
+  for (let i = 0; i < bands; i++) {
+    const isRed = i % 2 === 0;
+    ctx.fillStyle = isRed ? '#b62d26' : '#f4efe6';
+    ctx.fillRect(0, i * bh, size, bh + 1);
+    // Crisp soft edge shadow between bands
+    ctx.fillStyle = 'rgba(40, 28, 22, 0.16)';
+    ctx.fillRect(0, (i + 1) * bh - 2, size, 2);
+  }
+
+  // Subtle vertical coastal weathering & masonry speckle
+  for (let i = 0; i < 420; i++) {
+    const x = rand() * size;
+    const y = rand() * size;
+    ctx.fillStyle = rand() > 0.5 ? 'rgba(255,255,250,0.08)' : 'rgba(60,48,38,0.09)';
+    ctx.fillRect(x, y, 2 + rand() * 5, 6 + rand() * 18);
+  }
+
+  // Dark damp stone base skirt
+  const baseGrad = ctx.createLinearGradient(0, size * 0.84, 0, size);
+  baseGrad.addColorStop(0.0, 'rgba(72, 62, 50, 0.0)');
+  baseGrad.addColorStop(1.0, 'rgba(54, 46, 38, 0.65)');
+  ctx.fillStyle = baseGrad;
+  ctx.fillRect(0, size * 0.84, size, size * 0.16);
+
+  return configureTexture(THREE, canvas, { srgb: true, repeat: true, anisotropy: 4 });
+}
+
+/**
+ * Warm weathered ashlar Roman/Mediterranean stone viaduct masonry texture.
+ */
+function buildStoneViaductMap(THREE) {
+  const w = 512;
+  const h = 256;
+  const canvas = makeCanvas(w, h);
+  const ctx = canvas.getContext('2d');
+  const rand = mulberry32(3097);
+
+  ctx.fillStyle = '#c2ab86';
+  ctx.fillRect(0, 0, w, h);
+
+  const rows = 10;
+  const rh = h / rows;
+  for (let r = 0; r < rows; r++) {
+    const blocks = 10 + (r % 2) * 2;
+    const bw = w / blocks;
+    const offset = (r % 2) * (bw * 0.5);
+    for (let c = -1; c <= blocks; c++) {
+      const tone = 0.86 + rand() * 0.24;
+      const red = Math.min(255, Math.round(196 * tone));
+      const green = Math.min(255, Math.round(170 * tone));
+      const blue = Math.min(255, Math.round(132 * tone));
+      ctx.fillStyle = `rgb(${red},${green},${blue})`;
+      ctx.fillRect(c * bw + offset + 1.5, r * rh + 1.5, bw - 3, rh - 3);
+    }
+    ctx.fillStyle = 'rgba(78, 62, 42, 0.28)';
+    ctx.fillRect(0, r * rh, w, 1.5);
+  }
+
+  // Subtle vertical rainwater staining
+  for (let i = 0; i < 64; i++) {
+    const x = rand() * w;
+    const sw = 4 + rand() * 14;
+    const g = ctx.createLinearGradient(0, 0, 0, h * (0.4 + rand() * 0.6));
+    g.addColorStop(0.0, 'rgba(68, 56, 42, 0.14)');
+    g.addColorStop(1.0, 'rgba(68, 56, 42, 0.0)');
+    ctx.fillStyle = g;
+    ctx.fillRect(x, 0, sw, h);
+  }
+
+  return configureTexture(THREE, canvas, { srgb: true, repeat: true, anisotropy: 4 });
+}
+
+/**
+ * Soft feathered volumetric golden sunbeam / god-ray texture sheet.
+ */
+function buildGodRayMap(THREE) {
+  const w = 128;
+  const h = 256;
+  const canvas = makeCanvas(w, h);
+  const ctx = canvas.getContext('2d');
+  const img = ctx.createImageData(w, h);
+  const d = img.data;
+
+  for (let y = 0; y < h; y++) {
+    const v = y / (h - 1); // 0 = top sun source, 1 = bottom fading into mist
+    const vertFade = Math.pow(1 - v, 1.45) * smoothstep(Math.min(1, v / 0.14));
+    for (let x = 0; x < w; x++) {
+      const u = x / (w - 1);
+      const edge = Math.pow(Math.sin(u * Math.PI), 2.1);
+      const rays =
+        0.55 +
+        0.25 * Math.sin(u * Math.PI * 7.0 + 0.6) +
+        0.20 * Math.cos(u * Math.PI * 13.0 - 0.8);
+      const alpha = Math.max(0, Math.min(1, edge * vertFade * rays * 0.82));
+      const idx = (y * w + x) * 4;
+      d[idx] = 255;
+      d[idx + 1] = 236;
+      d[idx + 2] = 192;
+      d[idx + 3] = Math.round(alpha * 255);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return configureTexture(THREE, canvas, { srgb: true, repeat: false, anisotropy: 1 });
+}
+
+/**
  * Generates all procedural textures needed by AERO COAST v2.
  */
 export function createTextures(THREE) {
@@ -1053,6 +1306,11 @@ export function createTextures(THREE) {
   const softParticle = buildSoftParticle(THREE);
   const sparkStreak = buildSparkStreak(THREE);
   const glowRing = buildGlowRing(THREE);
+  const villaFacadeMap = buildVillaFacadeMap(THREE);
+  const terracottaRoofMap = buildTerracottaRoofMap(THREE);
+  const lighthouseStripeMap = buildLighthouseStripeMap(THREE);
+  const stoneViaductMap = buildStoneViaductMap(THREE);
+  const godRayMap = buildGodRayMap(THREE);
 
   const envTargets = [];
   const ownedEnvTextures = [];
@@ -1082,6 +1340,12 @@ export function createTextures(THREE) {
     softParticle,
     sparkStreak,
     glowRing,
+
+    villaFacadeMap,
+    terracottaRoofMap,
+    lighthouseStripeMap,
+    stoneViaductMap,
+    godRayMap,
 
     _envTargets: envTargets,
     _ownedEnvTextures: ownedEnvTextures,
@@ -1123,7 +1387,12 @@ export function disposeTextures(textures) {
     'waterfallMap',
     'softParticle',
     'sparkStreak',
-    'glowRing'
+    'glowRing',
+    'villaFacadeMap',
+    'terracottaRoofMap',
+    'lighthouseStripeMap',
+    'stoneViaductMap',
+    'godRayMap'
   ];
 
   const disposed = new Set();

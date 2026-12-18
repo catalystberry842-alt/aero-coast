@@ -435,27 +435,29 @@ function buildSkyMaterial(THREE) {
       .add(vec3(0.45, 0.25, 0.95).mul(bandB).mul(0.38));
     col = col.add(auEmerald.add(auCyanViolet).mul(auFade).mul(0.78));
 
-    // Multi-layer drifting procedural clouds projected gently across upper dome
-    const cloudPlaneY = max(posElev.add(0.18), float(0.10));
-    const cUv1 = dir.xz.div(cloudPlaneY).mul(0.72).add(vec2(uTime.mul(0.014), uTime.mul(-0.008)));
-    const cUv2 = dir.xz.div(cloudPlaneY).mul(1.38).add(vec2(uTime.mul(-0.009), uTime.mul(0.012)));
+    // Multi-layer drifting procedural cumulus clouds projected across upper dome
+    const cloudPlaneY = max(posElev.add(0.16), float(0.10));
+    const cUv1 = dir.xz.div(cloudPlaneY).mul(0.68).add(vec2(uTime.mul(0.012), uTime.mul(-0.007)));
+    const cUv2 = dir.xz.div(cloudPlaneY).mul(1.42).add(vec2(uTime.mul(-0.008), uTime.mul(0.011)));
+    const cUv3 = dir.xz.div(cloudPlaneY).mul(2.55).add(vec2(uTime.mul(0.005), uTime.mul(0.006)));
 
-    const f1 = sin(cUv1.x.mul(2.1).add(sin(cUv1.y.mul(1.7).add(uTime.mul(0.04))))).mul(0.5).add(0.5);
-    const f2 = sin(cUv1.y.mul(2.8).sub(cos(cUv1.x.mul(2.3)))).mul(0.5).add(0.5);
+    const f1 = sin(cUv1.x.mul(2.0).add(sin(cUv1.y.mul(1.6).add(uTime.mul(0.03))))).mul(0.5).add(0.5);
+    const f2 = sin(cUv1.y.mul(2.6).sub(cos(cUv1.x.mul(2.2)))).mul(0.5).add(0.5);
     const f3 = sin(cUv2.x.mul(3.1).add(cUv2.y.mul(2.4))).mul(0.5).add(0.5);
-    const f4 = cos(cUv2.x.mul(4.5).sub(cUv2.y.mul(3.8))).mul(0.5).add(0.5);
-    const cloudNoise = f1.mul(0.38).add(f2.mul(0.28)).add(f3.mul(0.22)).add(f4.mul(0.12));
+    const f4 = cos(cUv3.x.mul(3.8).sub(cUv3.y.mul(3.1))).mul(0.5).add(0.5);
+    const cloudNoise = f1.mul(0.36).add(f2.mul(0.26)).add(f3.mul(0.24)).add(f4.mul(0.14));
 
-    const cloudMask = smoothstep(float(0.50), float(0.78), cloudNoise)
-      .mul(smoothstep(float(0.02), float(0.20), posElev))
-      .mul(float(1.0).sub(smoothstep(float(0.78), float(1.0), posElev)));
+    const cloudMask = smoothstep(float(0.47), float(0.75), cloudNoise)
+      .mul(smoothstep(float(0.025), float(0.16), posElev))
+      .mul(float(1.0).sub(smoothstep(float(0.80), float(1.0), posElev)));
 
-    const sunRim = pow(max(sunDot, float(0.0001)), float(3.5)).mul(0.65).add(f3.mul(0.35));
-    const cloudCol = mix(uCloudShadow, uCloudColor, clamp(sunRim.mul(0.95).add(0.18), float(0.0), float(1.0)))
-      .add(uSunGlow.mul(pow(max(sunDot, float(0.0001)), float(10.0)).mul(0.45)));
+    const sunRim = pow(max(sunDot, float(0.0001)), float(2.8)).mul(0.58).add(f3.mul(0.42));
+    const cloudLight = clamp(sunRim.mul(1.08).add(f4.mul(0.24)).sub(0.06), float(0.0), float(1.0));
+    const cloudCol = mix(uCloudShadow, uCloudColor, cloudLight)
+      .add(uSunGlow.mul(pow(max(sunDot, float(0.0001)), float(8.0)).mul(0.52)));
 
     // Keep aurora/stars visible through wispy polar/dusk clouds
-    const cloudOpacity = mix(float(0.66), float(0.32), max(uAuroraStrength, uStarStrength));
+    const cloudOpacity = mix(float(0.82), float(0.32), max(uAuroraStrength, uStarStrength));
     return mix(col, cloudCol, cloudMask.mul(cloudOpacity));
   })();
 
@@ -956,10 +958,11 @@ export function createEnvironment(THREE, scene, textures, track, config) {
     })
   );
 
-  // Shared biome prop materials
+  // Shared biome prop materials (Mediterranean facade + terracotta tile maps from Nano Banana build!)
   const stuccoMat = trackDispose(
     new THREE.MeshStandardNodeMaterial({
       color: 0xffffff,
+      map: textures.villaFacadeMap || fallbackWhite,
       roughness: 0.78,
       metalness: 0.04
     })
@@ -967,14 +970,78 @@ export function createEnvironment(THREE, scene, textures, track, config) {
   const roofMat = trackDispose(
     new THREE.MeshStandardNodeMaterial({
       color: 0xffffff,
-      roughness: 0.72,
-      metalness: 0.08
+      map: textures.terracottaRoofMap || fallbackWhite,
+      roughness: 0.74,
+      metalness: 0.06
     })
   );
   const foliageMat = trackDispose(
     new THREE.MeshStandardNodeMaterial({
       color: 0xffffff,
-      roughness: 0.86,
+      roughness: 0.88,
+      metalness: 0.02
+    })
+  );
+  const barkMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0x4b3b2c,
+      roughness: 0.92,
+      metalness: 0.02
+    })
+  );
+  const sandBeachMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xc2a67a,
+      roughness: 0.96,
+      metalness: 0.0
+    })
+  );
+  const roadWallMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xc9b493,
+      map: textures.stoneViaductMap || textures.bridgeMap || fallbackWhite,
+      bumpMap: textures.bridgeBump || fallbackBump,
+      bumpScale: 0.28,
+      roughness: 0.88,
+      metalness: 0.04
+    })
+  );
+  const viaductStoneMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xe3cfad,
+      map: textures.stoneViaductMap || textures.bridgeMap || fallbackWhite,
+      bumpMap: textures.bridgeBump || fallbackBump,
+      bumpScale: 0.42,
+      roughness: 0.84,
+      metalness: 0.05
+    })
+  );
+  const lighthouseMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xffffff,
+      map: textures.lighthouseStripeMap || fallbackWhite,
+      roughness: 0.56,
+      metalness: 0.08
+    })
+  );
+  const ironDarkMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0x262d34,
+      roughness: 0.44,
+      metalness: 0.72
+    })
+  );
+  const lanternGlowMat = trackDispose(
+    new THREE.MeshBasicNodeMaterial({
+      color: 0xfff0b8
+    })
+  );
+  const headlandRockMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xba9b6e,
+      bumpMap: textures.wallBump || fallbackBump,
+      bumpScale: 0.72,
+      roughness: 0.94,
       metalness: 0.02
     })
   );
@@ -1022,6 +1089,34 @@ export function createEnvironment(THREE, scene, textures, track, config) {
       map: textures.wallMap || fallbackWhite,
       roughness: 0.84,
       metalness: 0.12
+    })
+  );
+  // Pure TSL feathered volumetric sunbeam material (zero rectangular box edge artifacts!)
+  const makeGodRayMat = (baseStrength = 0.2) => {
+    const uStrength = uniform(baseStrength);
+    const u = uv();
+    const edgeX = pow(max(sin(u.x.mul(3.14159)), float(0.0)), float(2.8));
+    const topFade = smoothstep(float(0.0), float(0.28), u.y);
+    const botFade = float(1.0).sub(smoothstep(float(0.72), float(1.0), u.y));
+    const streaks = sin(u.x.mul(18.0)).mul(0.22).add(cos(u.x.mul(31.0).add(0.8)).mul(0.14)).add(0.64);
+    const m = new THREE.MeshBasicNodeMaterial({
+      transparent: true,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+      fog: false
+    });
+    m.colorNode = vec3(1.0, 0.90, 0.68).mul(edgeX).mul(topFade).mul(botFade).mul(streaks).mul(uStrength);
+    m.opacityNode = clamp(edgeX.mul(topFade).mul(botFade).mul(streaks).mul(uStrength), float(0.0), float(0.45));
+    m.userData.uStrength = uStrength;
+    return trackDispose(m);
+  };
+  const mountainMat = trackDispose(
+    new THREE.MeshBasicNodeMaterial({
+      color: 0x7694ab,
+      transparent: true,
+      opacity: 0.78,
+      fog: false
     })
   );
 
@@ -1294,6 +1389,321 @@ export function createEnvironment(THREE, scene, textures, track, config) {
   }
 
   // ---------------------------------------------------------------------------
+  // 6b. Nano Banana Concept Hero Landmarks (Umbrella Pines, Lighthouse, Viaduct,
+  //     Pocket Beaches, Coastal Retaining Roads, God-Rays, Distant Mountains!)
+  // ---------------------------------------------------------------------------
+  // Umbrella Stone Pines (Pinus pinea) — distinct wide domed canopies atop slender trunks!
+  const PINES_PER_SEG = 2;
+  const pineCanopyGeo = new THREE.SphereGeometry(1.0, 9, 6);
+  pineCanopyGeo.scale(1.38, 0.52, 1.38);
+  const pineCanopyMesh = makeInstanced(pineCanopyGeo, foliageMat, SLOT_COUNT * PINES_PER_SEG, false);
+  const pineTrunkMesh = makeInstanced(new THREE.CylinderGeometry(0.18, 0.30, 1.0, 6), barkMat, SLOT_COUNT * PINES_PER_SEG);
+
+  // Mid-cliff stone retaining-wall coastal roadway ledge (Amalfi Coast)
+  const ROADS_PER_SEG = 1;
+  const roadWallMesh = makeInstanced(new THREE.BoxGeometry(1, 1, 1), roadWallMat, SLOT_COUNT * ROADS_PER_SEG);
+
+  // Golden sandy pocket beaches tucked gently at cove waterline (Amalfi Coast)
+  const BEACHES_PER_SEG = 1;
+  const beachGeo = new THREE.CylinderGeometry(0.85, 1.25, 1.0, 9);
+  beachGeo.scale(1.0, 1.0, 2.0);
+  const beachMesh = makeInstanced(beachGeo, sandBeachMat, SLOT_COUNT * BEACHES_PER_SEG);
+
+  // Helper: Iconic Red-and-White Striped Coastal Lighthouse + Keeper's Cottage + Rocky Headland
+  function createLighthouseLandmark() {
+    const g = new THREE.Group();
+    g.visible = false;
+
+    // Multi-boulder craggy golden limestone rocky headland promontory (no striped cylinder!)
+    const baseRock = new THREE.Mesh(trackDispose(new THREE.DodecahedronGeometry(16.5, 1)), headlandRockMat);
+    baseRock.scale.set(1.18, 0.78, 1.32);
+    baseRock.position.set(2.5, 7.5, 0);
+    baseRock.castShadow = true;
+    baseRock.receiveShadow = true;
+    g.add(baseRock);
+
+    const upperLedge = new THREE.Mesh(trackDispose(new THREE.DodecahedronGeometry(12.2, 1)), headlandRockMat);
+    upperLedge.scale.set(1.12, 0.62, 1.08);
+    upperLedge.position.set(0.5, 14.5, 0.2);
+    upperLedge.receiveShadow = true;
+    g.add(upperLedge);
+
+    const sideBoulder = new THREE.Mesh(trackDispose(new THREE.DodecahedronGeometry(8.5, 0)), headlandRockMat);
+    sideBoulder.scale.set(1.1, 0.72, 1.25);
+    sideBoulder.position.set(-7.2, 3.2, 4.8);
+    g.add(sideBoulder);
+
+    // Crashing white surf ring hugging the headland base
+    const surfGeo = trackDispose(new THREE.RingGeometry(13.5, 22.8, 22));
+    surfGeo.rotateX(-Math.PI / 2);
+    const surf = new THREE.Mesh(surfGeo, shoreFoamBundle.material);
+    surf.position.set(0.5, WATER_Y + 0.52, 0);
+    g.add(surf);
+
+    // Stone terrace plinth directly beneath lighthouse & cottage
+    const plinth = new THREE.Mesh(trackDispose(new THREE.BoxGeometry(17, 2.6, 13.5)), roadWallMat);
+    plinth.position.set(1.6, 19.6, 0.4);
+    plinth.receiveShadow = true;
+    g.add(plinth);
+
+    // Tapering red-and-white striped masonry lighthouse tower
+    const towerGeo = trackDispose(new THREE.CylinderGeometry(2.2, 3.65, 22.0, 20, 1));
+    const tower = new THREE.Mesh(towerGeo, lighthouseMat);
+    tower.position.set(-2.4, 31.6, 0);
+    tower.castShadow = true;
+    tower.receiveShadow = true;
+    g.add(tower);
+
+    // Dark iron watch gallery & parapet ring
+    const gallery = new THREE.Mesh(trackDispose(new THREE.CylinderGeometry(3.0, 2.45, 1.35, 18)), ironDarkMat);
+    gallery.position.set(-2.4, 42.6, 0);
+    g.add(gallery);
+    const rail = new THREE.Mesh(trackDispose(new THREE.TorusGeometry(2.85, 0.14, 6, 18)), ironDarkMat);
+    rail.rotation.x = Math.PI / 2;
+    rail.position.set(-2.4, 43.8, 0);
+    g.add(rail);
+
+    // Glowing warm glass lantern room + pure TSL soft radial beacon glow (zero disc edge!)
+    const lantern = new THREE.Mesh(trackDispose(new THREE.CylinderGeometry(1.75, 1.75, 2.8, 12)), lanternGlowMat);
+    lantern.position.set(-2.4, 44.6, 0);
+    g.add(lantern);
+
+    const hUv = uv();
+    const hDist = length(hUv.sub(vec2(0.5, 0.5))).mul(2.0);
+    const hFalloff = pow(max(float(1.0).sub(hDist), float(0.0)), float(2.8));
+    const haloMat = trackDispose(
+      new THREE.MeshBasicNodeMaterial({
+        transparent: true,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+        side: THREE.DoubleSide,
+        fog: false
+      })
+    );
+    haloMat.colorNode = vec3(1.0, 0.90, 0.62).mul(hFalloff).mul(0.85);
+    haloMat.opacityNode = clamp(hFalloff.mul(0.85), float(0.0), float(0.9));
+    const halo = new THREE.Mesh(trackDispose(new THREE.PlaneGeometry(18, 18)), haloMat);
+    halo.position.set(-2.4, 44.6, 0);
+    g.add(halo);
+
+    // Crimson domed cupola roof + brass finial spike
+    const cupolaMat = trackDispose(new THREE.MeshStandardNodeMaterial({ color: 0xaa2b24, roughness: 0.42, metalness: 0.25 }));
+    const cupola = new THREE.Mesh(trackDispose(new THREE.SphereGeometry(2.0, 14, 10, 0, Math.PI * 2, 0, Math.PI * 0.55)), cupolaMat);
+    cupola.position.set(-2.4, 45.9, 0);
+    g.add(cupola);
+    const finial = new THREE.Mesh(trackDispose(new THREE.ConeGeometry(0.32, 2.4, 8)), ironDarkMat);
+    finial.position.set(-2.4, 48.6, 0);
+    g.add(finial);
+
+    // Attached white Mediterranean keeper's cottage with shuttered windows & terracotta roof
+    const cottage = new THREE.Mesh(trackDispose(new THREE.BoxGeometry(9.6, 6.2, 7.6)), stuccoMat);
+    cottage.position.set(4.6, 23.8, 0.8);
+    cottage.castShadow = true;
+    cottage.receiveShadow = true;
+    g.add(cottage);
+
+    const cRoof = new THREE.Mesh(trackDispose(new THREE.ConeGeometry(7.6, 3.6, 4)), roofMat);
+    cRoof.rotation.y = Math.PI * 0.25;
+    cRoof.scale.set(1.06, 1.0, 0.86);
+    cRoof.position.set(4.6, 28.6, 0.8);
+    cRoof.castShadow = true;
+    g.add(cRoof);
+
+    // Little umbrella pine framing the cottage terrace
+    const pTrunk = new THREE.Mesh(trackDispose(new THREE.CylinderGeometry(0.32, 0.48, 8.5, 6)), barkMat);
+    pTrunk.position.set(9.2, 24.8, 3.8);
+    g.add(pTrunk);
+    const pCrown = new THREE.Mesh(trackDispose(pineCanopyGeo.clone()), trackDispose(new THREE.MeshStandardNodeMaterial({ color: 0x3b5c2d, roughness: 0.88 })));
+    pCrown.scale.set(4.6, 4.2, 4.6);
+    pCrown.position.set(9.2, 29.6, 3.8);
+    g.add(pCrown);
+
+    rootGroup.add(g);
+    return { group: g, halo, targetS: -1 };
+  }
+
+  const LIGHTHOUSE_COUNT = 2;
+  const lighthousePool = [];
+  for (let i = 0; i < LIGHTHOUSE_COUNT; i++) {
+    lighthousePool.push(createLighthouseLandmark());
+  }
+
+  // Helper: Real 3D Open-Arch Roman/Mediterranean Stone Viaduct Bridge
+  // Built strictly from solid masonry piers + curved arch rings + roadway deck (ZERO Shape.holes triangulation issues!)
+  function createViaductLandmark() {
+    const g = new THREE.Group();
+    g.visible = false;
+
+    const deckTopY = 50.0;
+    const deckH = 4.6;
+    const pierDepth = 9.4;
+
+    // Continuous top ashlar stone roadway deck, projecting cornice & twin parapets
+    const deckBeam = new THREE.Mesh(trackDispose(new THREE.BoxGeometry(276, deckH, pierDepth)), viaductStoneMat);
+    deckBeam.position.set(0, deckTopY - deckH * 0.5, 0);
+    deckBeam.castShadow = true;
+    deckBeam.receiveShadow = true;
+    g.add(deckBeam);
+
+    const cornice = new THREE.Mesh(trackDispose(new THREE.BoxGeometry(280, 1.8, pierDepth + 2.8)), roadWallMat);
+    cornice.position.set(0, deckTopY + 0.8, 0);
+    g.add(cornice);
+
+    const parapetL = new THREE.Mesh(trackDispose(new THREE.BoxGeometry(280, 2.1, 1.2)), roadWallMat);
+    parapetL.position.set(0, deckTopY + 2.6, -(pierDepth * 0.5 + 0.6));
+    g.add(parapetL);
+    const parapetR = new THREE.Mesh(trackDispose(new THREE.BoxGeometry(280, 2.1, 1.2)), roadWallMat);
+    parapetR.position.set(0, deckTopY + 2.6, pierDepth * 0.5 + 0.6);
+    g.add(parapetR);
+
+    // Tall tapering stone piers planted deep into the sea (central piers STRICTLY at +-44m outside corridor!)
+    const pierSpecs = [
+      { x: -124, w: 9.0 },
+      { x: -84, w: 8.8 },
+      { x: -44, w: 9.6 },
+      { x: 44, w: 9.6 },
+      { x: 84, w: 8.8 },
+      { x: 124, w: 9.0 }
+    ];
+    const wetCollarMat = trackDispose(new THREE.MeshStandardNodeMaterial({ color: 0x4b3f31, roughness: 0.44 }));
+    const pierFoamGeo = trackDispose(new THREE.RingGeometry(6.8, 13.8, 18));
+    pierFoamGeo.rotateX(-Math.PI / 2);
+
+    for (const ps of pierSpecs) {
+      const pH = deckTopY - deckH + 4.0;
+      const pier = new THREE.Mesh(trackDispose(new THREE.BoxGeometry(ps.w, pH, pierDepth)), viaductStoneMat);
+      pier.position.set(ps.x, pH * 0.5 - 4.0, 0);
+      pier.castShadow = true;
+      pier.receiveShadow = true;
+      g.add(pier);
+
+      // Decorative stone impost capital shelf right where arches spring
+      const cap = new THREE.Mesh(trackDispose(new THREE.BoxGeometry(ps.w + 2.2, 2.0, pierDepth + 1.8)), roadWallMat);
+      cap.position.set(ps.x, Math.abs(ps.x) === 44 ? 25.0 : 30.0, 0);
+      g.add(cap);
+
+      if (Math.abs(ps.x) === 44) {
+        const collar = new THREE.Mesh(trackDispose(new THREE.BoxGeometry(ps.w + 2.2, 5.2, pierDepth + 2.2)), wetCollarMat);
+        collar.position.set(ps.x, 1.8, 0);
+        g.add(collar);
+        const pFoam = new THREE.Mesh(pierFoamGeo, shoreFoamBundle.material);
+        pFoam.position.set(ps.x, WATER_Y + 0.58, 0);
+        g.add(pFoam);
+      }
+    }
+
+    // Helper: curved Roman semicircular/elliptical arch ring + spandrel wedge struts (100% open underneath!)
+    const addStoneArch = (cx, halfSpan, springY, crownY, ringThick, segs) => {
+      for (let i = 0; i < segs; i++) {
+        const t0 = i / segs;
+        const t1 = (i + 1) / segs;
+        const tm = (t0 + t1) * 0.5;
+        const a0 = Math.PI * (1 - t0);
+        const a1 = Math.PI * (1 - t1);
+        const am = Math.PI * (1 - tm);
+        const x0 = cx + Math.cos(a0) * halfSpan;
+        const y0 = springY + Math.sin(a0) * (crownY - springY);
+        const x1 = cx + Math.cos(a1) * halfSpan;
+        const y1 = springY + Math.sin(a1) * (crownY - springY);
+        const mx = cx + Math.cos(am) * halfSpan;
+        const my = springY + Math.sin(am) * (crownY - springY);
+        const segLen = Math.hypot(x1 - x0, y1 - y0) + 0.65;
+        const ang = Math.atan2(y1 - y0, x1 - x0);
+
+        const voussoir = new THREE.Mesh(
+          trackDispose(new THREE.BoxGeometry(segLen, ringThick, pierDepth - 0.15)),
+          viaductStoneMat
+        );
+        voussoir.position.set(mx, my + ringThick * 0.35, 0);
+        voussoir.rotation.z = ang;
+        voussoir.castShadow = true;
+        voussoir.receiveShadow = true;
+        g.add(voussoir);
+
+        // Masonry spandrel filler rising strictly ABOVE the arch ring up to the roadway beam underside
+        const deckBottom = deckTopY - deckH;
+        const spTop = deckBottom;
+        const spBot = my + ringThick * 0.4;
+        const spH = spTop - spBot;
+        if (spH > 0.6) {
+          const spW = Math.abs(x1 - x0) + 0.55;
+          const sp = new THREE.Mesh(
+            trackDispose(new THREE.BoxGeometry(spW, spH, pierDepth - 0.7)),
+            viaductStoneMat
+          );
+          sp.position.set(mx, spBot + spH * 0.5, 0);
+          g.add(sp);
+        }
+      }
+    };
+
+    // Grand wide open central arch spanning [-39.2, +39.2] (78.4m clear width! crown Y=44.0m -> 31m clearance over Y=13!)
+    addStoneArch(0, 39.2, 24.5, 43.8, 3.2, 16);
+    // Flanking tall open Roman stone arches
+    addStoneArch(-64, 15.6, 29.8, 44.0, 2.5, 10);
+    addStoneArch(64, 15.6, 29.8, 44.0, 2.5, 10);
+    addStoneArch(-104, 15.6, 29.8, 44.0, 2.5, 10);
+    addStoneArch(104, 15.6, 29.8, 44.0, 2.5, 10);
+
+    rootGroup.add(g);
+    return { group: g, targetS: -1 };
+  }
+
+  const VIADUCT_COUNT = 2;
+  const viaductPool = [];
+  for (let i = 0; i < VIADUCT_COUNT; i++) {
+    viaductPool.push(createViaductLandmark());
+  }
+
+  // Diagonal Golden Volumetric Sunbeams (pure TSL soft shafts pouring off right ridge!)
+  const godRayGroup = new THREE.Group();
+  const godRayPlanes = [];
+  const rayConfigs = [
+    { offX: 78, offY: 66, ahead: 195, w: 72, h: 175, rotZ: 0.46, baseOp: 0.24 },
+    { offX: 112, offY: 74, ahead: 255, w: 88, h: 195, rotZ: 0.48, baseOp: 0.19 },
+    { offX: 58, offY: 62, ahead: 310, w: 66, h: 165, rotZ: 0.44, baseOp: 0.16 },
+    { offX: 98, offY: 82, ahead: 390, w: 96, h: 210, rotZ: 0.49, baseOp: 0.14 }
+  ];
+  for (const rc of rayConfigs) {
+    const rMat = makeGodRayMat(rc.baseOp);
+    const rMesh = new THREE.Mesh(trackDispose(new THREE.PlaneGeometry(rc.w, rc.h)), rMat);
+    rMesh.frustumCulled = false;
+    godRayGroup.add(rMesh);
+    godRayPlanes.push({ mesh: rMesh, mat: rMat, cfg: rc });
+  }
+  rootGroup.add(godRayGroup);
+
+  // Layered Hazy Blue-Slate Distant Coastal Mountain Peaks framing horizon behind viaducts
+  const mountainRingGroup = new THREE.Group();
+  const mtnPeaks = [
+    { angle: -0.22, dist: 810, w: 280, h: 155, col: 0x6f8ca1, op: 0.68 },
+    { angle: 0.04, dist: 840, w: 320, h: 138, col: 0x7c97ab, op: 0.62 },
+    { angle: 0.26, dist: 790, w: 260, h: 168, col: 0x688499, op: 0.72 },
+    { angle: -0.45, dist: 760, w: 290, h: 190, col: 0x617d91, op: 0.74 },
+    { angle: 0.50, dist: 775, w: 270, h: 175, col: 0x6c879c, op: 0.68 },
+    { angle: -0.10, dist: 690, w: 210, h: 112, col: 0x87a2b5, op: 0.50 }
+  ];
+  const mtnMats = [];
+  for (const mp of mtnPeaks) {
+    const mGeo = trackDispose(new THREE.ConeGeometry(mp.w * 0.58, mp.h, 7));
+    mGeo.scale(1.35, 1.0, 0.72);
+    const mMat = trackDispose(mountainMat.clone());
+    mMat.color.setHex(mp.col);
+    mMat.opacity = mp.op;
+    mtnMats.push(mMat);
+    const mMesh = new THREE.Mesh(mGeo, mMat);
+    mMesh.position.set(
+      Math.sin(mp.angle) * mp.dist,
+      mp.h * 0.36 - 8,
+      -Math.cos(mp.angle) * mp.dist
+    );
+    mMesh.rotation.y = mp.angle + 0.3;
+    mMesh.frustumCulled = false;
+    mountainRingGroup.add(mMesh);
+  }
+  rootGroup.add(mountainRingGroup);
+
+  // ---------------------------------------------------------------------------
   // 7. Blazing Speed FX: Subtle Peripheral Air-Speed Streaks & Biome Particles
   // ---------------------------------------------------------------------------
   const STREAK_COUNT = isMobile ? 36 : 52;
@@ -1381,10 +1791,15 @@ export function createEnvironment(THREE, scene, textures, track, config) {
     neonGantryChord.instanceMatrix.needsUpdate = true;
     neonGantryGlow.instanceMatrix.needsUpdate = true;
     neonGantryCable.instanceMatrix.needsUpdate = true;
+    pineCanopyMesh.instanceMatrix.needsUpdate = true;
+    pineTrunkMesh.instanceMatrix.needsUpdate = true;
+    roadWallMesh.instanceMatrix.needsUpdate = true;
+    beachMesh.instanceMatrix.needsUpdate = true;
 
     if (villaWallMesh.instanceColor) villaWallMesh.instanceColor.needsUpdate = true;
     if (villaRoofMesh.instanceColor) villaRoofMesh.instanceColor.needsUpdate = true;
     if (treeCrownMesh.instanceColor) treeCrownMesh.instanceColor.needsUpdate = true;
+    if (pineCanopyMesh.instanceColor) pineCanopyMesh.instanceColor.needsUpdate = true;
     if (spireMesh.instanceColor) spireMesh.instanceColor.needsUpdate = true;
     if (mesaMesh.instanceColor) mesaMesh.instanceColor.needsUpdate = true;
     if (iceFloeMesh.instanceColor) iceFloeMesh.instanceColor.needsUpdate = true;
@@ -1628,6 +2043,24 @@ export function createEnvironment(THREE, scene, textures, track, config) {
     for (let c = 0; c < 4; c++) {
       neonGantryCable.setMatrixAt(slot * 4 + c, _hideMatrix);
     }
+    for (let k = 0; k < PINES_PER_SEG; k++) {
+      pineCanopyMesh.setMatrixAt(slot * PINES_PER_SEG + k, _hideMatrix);
+      pineTrunkMesh.setMatrixAt(slot * PINES_PER_SEG + k, _hideMatrix);
+    }
+    roadWallMesh.setMatrixAt(slot, _hideMatrix);
+    beachMesh.setMatrixAt(slot, _hideMatrix);
+
+    // Helper: sample exact interpolated wall surface Y at lateral offset `off`
+    const sampleCliffY = (offVal, offArr, hArr) => {
+      for (let i = 0; i < PROFILE_COUNT - 1; i++) {
+        if (offVal >= offArr[i] && offVal <= offArr[i + 1]) {
+          const span = Math.max(0.001, offArr[i + 1] - offArr[i]);
+          const u = (offVal - offArr[i]) / span;
+          return hArr[i] + (hArr[i + 1] - hArr[i]) * u;
+        }
+      }
+      return hArr[6];
+    };
 
     // Avoid cluttering right on top of monumental biome portals
     if (!nearPortal && segIdx >= 0) {
@@ -1637,44 +2070,72 @@ export function createEnvironment(THREE, scene, textures, track, config) {
 
       if (domBiome.id === 'golden_coast') {
         computeWallProfile(segIdx * SUB_Z + 1, -1, hw, WALL_H, _profOff, _profH);
-        const crestYL = _profH[6];
+        const offL = Float32Array.from(_profOff);
+        const hL = Float32Array.from(_profH);
         computeWallProfile(segIdx * SUB_Z + 1, 1, hw, WALL_H, _profOff, _profH);
-        const crestYR = _profH[6];
+        const offR = Float32Array.from(_profOff);
+        const hR = Float32Array.from(_profH);
 
-        // Pastel Mediterranean hillside villas nestled cleanly BACK onto the upper terrace shelf
-        const villaPalettes = [0xf4ead8, 0xedd3ac, 0xe8c4a4, 0xe9e4d8];
-        const roofPalettes = [0xb65e40, 0xc26e4a, 0x9f4f38];
+        // Textured Mediterranean hillside villas nestled cleanly into sunlit upper cliff shelves
+        const villaPalettes = [0xf8f2e6, 0xf2e1c4, 0xecd4ba, 0xf4eee4];
+        const roofPalettes = [0xc97454, 0xd4835e, 0xb86647];
         for (let k = 0; k < VILLAS_PER_SEG; k++) {
           const hk = hash2i(segIdx, 40 + k);
-          if (hk < 0.42) continue;
+          if (hk < 0.28) continue;
           const side = k === 0 ? -1 : 1;
-          const off = hw + 18 + hk * 12;
-          const vw = 7.2 + hk * 5.2;
-          const vh = 6.0 + hash2i(segIdx, 60 + k) * 5.2;
-          const vd = 6.8 + hk * 4.4;
-          const crestY = side === -1 ? crestYL : crestYR;
-          const vy = Math.max(46, crestY - 4.0 + vh * 0.25);
+          const off = hw + 10 + hk * 14;
+          const vw = 7.6 + hk * 5.2;
+          const vh = 6.2 + hash2i(segIdx, 60 + k) * 4.8;
+          const vd = 7.2 + hk * 4.2;
+          const shelfY = sampleCliffY(off, side === -1 ? offL : offR, side === -1 ? hL : hR);
+          const vy = shelfY + vh * 0.16; // firmly anchored into the cliff rock!
           const px = mx + side * mrx * off;
           const pz = mz + side * mrz * off;
           const wallCol = villaPalettes[(Math.abs(segIdx) + k) % villaPalettes.length];
           const roofCol = roofPalettes[(Math.abs(segIdx) + k) % roofPalettes.length];
-          placeBoxMatrix(villaWallMesh, slot * VILLAS_PER_SEG + k, px, vy, pz, mYaw + (hk - 0.5) * 0.35, vw, vh, vd, wallCol);
-          placeBoxMatrix(villaRoofMesh, slot * VILLAS_PER_SEG + k, px, vy + vh * 0.5 + vh * 0.19, pz, mYaw + Math.PI * 0.25 + (hk - 0.5) * 0.35, vw * 1.06, vh * 0.46, vd * 1.06, roofCol);
+          placeBoxMatrix(villaWallMesh, slot * VILLAS_PER_SEG + k, px, vy, pz, mYaw + (hk - 0.5) * 0.28, vw, vh, vd, wallCol);
+          placeBoxMatrix(villaRoofMesh, slot * VILLAS_PER_SEG + k, px, vy + vh * 0.5 + vh * 0.21, pz, mYaw + Math.PI * 0.25 + (hk - 0.5) * 0.28, vw * 1.12, vh * 0.52, vd * 1.12, roofCol);
         }
-        // Cypress & coastal pine trees along ridge lines
+
+        // Slender grounded Italian cypress spires beside villas & ledges
         for (let k = 0; k < TREES_PER_SEG; k++) {
           const hk = hash2i(segIdx, 70 + k);
           const side = k % 2 === 0 ? -1 : 1;
-          const off = hw + 11 + hk * 20;
-          const crestY = side === -1 ? crestYL : crestYR;
-          const ty = Math.max(44, crestY - 3.0);
-          const th = 9.5 + hk * 10.5;
-          const tr = 2.2 + hk * 2.4;
-          const sJit = (hash2i(segIdx, 90 + k) - 0.5) * SEG_LEN * 0.8;
+          const off = hw + 8 + hk * 20;
+          const groundY = sampleCliffY(off, side === -1 ? offL : offR, side === -1 ? hL : hR);
+          const th = 8.5 + hk * 9.5;
+          const tr = 1.65 + hk * 1.45;
+          const sJit = (hash2i(segIdx, 90 + k) - 0.5) * SEG_LEN * 0.78;
           const px = mx + _segSample.tx * sJit + side * mrx * off;
           const pz = mz + _segSample.tz * sJit + side * mrz * off;
-          const col = k % 2 === 0 ? domBiome.foliageMain : domBiome.foliageAlt;
-          placeBoxMatrix(treeCrownMesh, slot * TREES_PER_SEG + k, px, ty + th * 0.45, pz, hk * 6.28, tr, th, tr, col);
+          const col = k % 2 === 0 ? 0x2f542a : 0x456b32;
+          // Embed bottom slightly below shelf so zero trees ever float!
+          placeBoxMatrix(treeCrownMesh, slot * TREES_PER_SEG + k, px, groundY + th * 0.34, pz, hk * 6.28, tr, th, tr, col);
+        }
+
+        // Iconic Mediterranean umbrella stone pines (Pinus pinea) framing cliff shoulders
+        for (let k = 0; k < PINES_PER_SEG; k++) {
+          const hk = hash2i(segIdx, 155 + k);
+          const side = k === 0 ? -1 : 1;
+          const off = hw + 7 + hk * 16;
+          const groundY = sampleCliffY(off, side === -1 ? offL : offR, side === -1 ? hL : hR);
+          const trunkH = 7.5 + hk * 5.2;
+          const crownR = 4.6 + hk * 3.4;
+          const sJit = (hash2i(segIdx, 165 + k) - 0.5) * SEG_LEN * 0.7;
+          const px = mx + _segSample.tx * sJit + side * mrx * off;
+          const pz = mz + _segSample.tz * sJit + side * mrz * off;
+          placeBoxMatrix(pineTrunkMesh, slot * PINES_PER_SEG + k, px, groundY + trunkH * 0.32, pz, hk * 6.28, 1.0, trunkH, 1.0);
+          const pCol = hk > 0.5 ? 0x4a6f33 : 0x385928;
+          placeBoxMatrix(pineCanopyMesh, slot * PINES_PER_SEG + k, px, groundY + trunkH * 0.84, pz, hk * 6.28, crownR, crownR * 0.88, crownR, pCol);
+        }
+
+        // Subtle golden sandy pocket beaches sloping gently into coves
+        if (r2 > 0.68 && Math.abs(sMid - 195) > 42 && Math.abs(sMid - 340) > 38) {
+          const side = r0 > 0.5 ? -1 : 1;
+          const off = hw - 0.8;
+          const px = mx + side * mrx * off;
+          const pz = mz + side * mrz * off;
+          placeBoxMatrix(beachMesh, slot, px, WATER_Y + 0.08, pz, mYaw, 5.8, 0.72, 10.2);
         }
       } else if (domBiome.id === 'emerald_fjord') {
         computeWallProfile(segIdx * SUB_Z + 1, -1, hw, WALL_H, _profOff, _profH);
@@ -2065,6 +2526,104 @@ export function createEnvironment(THREE, scene, textures, track, config) {
       jz - _sunDirVec.z * 110
     );
 
+    // Update hero coastal landmarks (lighthouse promontories, 5-arch stone viaducts, god-rays, distant mountains)
+    const bLen = WORLD.BIOME_LENGTH || 2050;
+    const cycleLen = bLen * BIOMES.length;
+    const goldenFade =
+      _biomeState.index === 0
+        ? 1.0 - _biomeState.blend
+        : _biomeState.nextIndex === 0
+        ? _biomeState.blend
+        : 0.0;
+
+    // Beacon glow breathing + lighthouse placement (first hero lighthouse at s=195m RIGHT headland!)
+    const lhOffsets = [195, 1140];
+    const baseCycle = Math.floor(safeS / cycleLen);
+    let lhSlot = 0;
+    for (let cy = baseCycle; cy <= baseCycle + 1 && lhSlot < LIGHTHOUSE_COUNT; cy++) {
+      const cyStart = cy * cycleLen;
+      for (const off of lhOffsets) {
+        if (lhSlot >= LIGHTHOUSE_COUNT) break;
+        const ls = cyStart + off;
+        if (ls >= safeS - VISIBLE_BEHIND && ls <= safeS + VISIBLE_AHEAD) {
+          const lh = lighthousePool[lhSlot++];
+          lh.group.visible = true;
+          if (lh.targetS !== ls) {
+            lh.targetS = ls;
+            track.sample(ls, _segSample);
+            const hw = _segSample.halfWidth;
+            // Right-hand jutting headland matching concept composition!
+            const sideOff = hw + 3.2;
+            lh.group.position.set(
+              _segSample.x + _segSample.rx * sideOff,
+              WATER_Y,
+              _segSample.z + _segSample.rz * sideOff
+            );
+            lh.group.rotation.set(0, _segSample.yaw, 0);
+          }
+          const pulse = 0.62 + 0.38 * Math.sin(t * 2.6 + lhSlot * 1.4);
+          lh.halo.scale.setScalar(0.85 + pulse * 0.45);
+          lh.halo.rotation.y = -lh.group.rotation.y + _trackSample.yaw;
+        }
+      }
+    }
+    while (lhSlot < LIGHTHOUSE_COUNT) {
+      const lh = lighthousePool[lhSlot++];
+      lh.group.visible = false;
+      lh.targetS = -1;
+    }
+
+    // Grand 5-arch Roman stone viaduct placement (first hero viaduct at s=340m straight behind lighthouse!)
+    const vdOffsets = [340, 1290];
+    let vdSlot = 0;
+    for (let cy = baseCycle; cy <= baseCycle + 1 && vdSlot < VIADUCT_COUNT; cy++) {
+      const cyStart = cy * cycleLen;
+      for (const off of vdOffsets) {
+        if (vdSlot >= VIADUCT_COUNT) break;
+        const vs = cyStart + off;
+        if (vs >= safeS - VISIBLE_BEHIND && vs <= safeS + VISIBLE_AHEAD) {
+          const vd = viaductPool[vdSlot++];
+          vd.group.visible = true;
+          if (vd.targetS !== vs) {
+            vd.targetS = vs;
+            track.sample(vs, _segSample);
+            vd.group.position.set(_segSample.x, WATER_Y, _segSample.z);
+            vd.group.rotation.set(0, _segSample.yaw, 0);
+          }
+        }
+      }
+    }
+    while (vdSlot < VIADUCT_COUNT) {
+      const vd = viaductPool[vdSlot++];
+      vd.group.visible = false;
+      vd.targetS = -1;
+    }
+
+    // Diagonal golden volumetric sunbeams streaming across upper-right cliff in Amalfi Coast
+    godRayGroup.visible = goldenFade > 0.02;
+    if (godRayGroup.visible) {
+      for (let i = 0; i < godRayPlanes.length; i++) {
+        const gp = godRayPlanes[i];
+        const rc = gp.cfg;
+        const px = jx + _trackSample.tx * rc.ahead + _trackSample.rx * rc.offX;
+        const pz = jz + _trackSample.tz * rc.ahead + _trackSample.rz * rc.offX;
+        gp.mesh.position.set(px, rc.offY, pz);
+        gp.mesh.rotation.set(0, _trackSample.yaw, rc.rotZ);
+        const breathe = 0.85 + 0.15 * Math.sin(t * 0.9 + i * 1.7);
+        gp.mat.userData.uStrength.value = rc.baseOp * goldenFade * breathe;
+      }
+    }
+
+    // Layered hazy blue-slate distant mountain peaks framing sunlit horizon beyond viaduct
+    mountainRingGroup.visible = goldenFade > 0.02;
+    if (mountainRingGroup.visible) {
+      mountainRingGroup.position.set(jx, WATER_Y, jz);
+      mountainRingGroup.rotation.set(0, _trackSample.yaw * 0.65, 0);
+      for (let i = 0; i < mtnMats.length; i++) {
+        mtnMats[i].opacity = mtnPeaks[i].op * goldenFade;
+      }
+    }
+
     // Recycle curving canyon segments & transition portals
     updateSegments(safeS);
     updatePortals(safeS);
@@ -2080,6 +2639,14 @@ export function createEnvironment(THREE, scene, textures, track, config) {
     for (let i = 0; i < portalGroupList.length; i++) {
       portalGroupList[i].portalK = -1;
       portalGroupList[i].group.visible = false;
+    }
+    for (let i = 0; i < lighthousePool.length; i++) {
+      lighthousePool[i].targetS = -1;
+      lighthousePool[i].group.visible = false;
+    }
+    for (let i = 0; i < viaductPool.length; i++) {
+      viaductPool[i].targetS = -1;
+      viaductPool[i].group.visible = false;
     }
     initialized = false;
     update(0, 0, { x: 0, y: WORLD.ALTITUDE, z: 0 }, 0, WORLD.BASE_SPEED, 0);
