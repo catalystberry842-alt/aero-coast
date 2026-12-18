@@ -1,1709 +1,2168 @@
-import { WORLD as DEFAULT_WORLD, COLORS as DEFAULT_COLORS } from './config.js';
+/**
+ * WebGPU / TSL 5-biome curving coastal & canyon world engine for AERO COAST v2.
+ * Zero raw GLSL ShaderMaterial — uses Three.js NodeMaterials & TSL exclusively
+ * so rendering works seamlessly on both WebGPU (WGSL) and WebGL2 fallback.
+ */
+import * as TSL from 'three/tsl';
+import { BIOMES, getBiomeBlendState, lerpBiome } from './biomes.js';
 
-// Deterministic PRNG (mulberry32)
-function createRng(seed) {
+const {
+  Fn,
+  uniform,
+  uv,
+  positionLocal,
+  positionGeometry,
+  positionWorld,
+  normalWorld,
+  cameraPosition,
+  time,
+  sin,
+  cos,
+  mix,
+  pow,
+  max,
+  min,
+  clamp,
+  smoothstep,
+  normalize,
+  dot,
+  reflect,
+  abs,
+  floor,
+  fract,
+  length,
+  sqrt,
+  exp,
+  vec2,
+  vec3,
+  vec4,
+  float,
+  texture,
+  varying
+} = TSL;
+
+function mulberry32(seed) {
   let a = seed >>> 0;
-  return function rng() {
-    a = (a + 0x6d2b79f5) >>> 0;
+  return function () {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
 }
 
-function hash3(ix, iy, iz) {
-  let n = Math.imul(ix, 374761393) + Math.imul(iy, 668265263) + Math.imul(iz, 2147483647);
-  n = (n ^ (n >>> 13)) >>> 0;
-  n = Math.imul(n, 1274126177) >>> 0;
-  return ((n ^ (n >>> 16)) >>> 0) / 4294967296;
+function hash2i(a, b) {
+  let h = Math.imul(a | 0, 374761393) + Math.imul(b | 0, 668265263);
+  h = (h ^ (h >>> 13)) >>> 0;
+  h = Math.imul(h, 1274126177) >>> 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
-function smoothstep(t) {
-  return t * t * (3 - 2 * t);
+function hash3i(a, b, c) {
+  let h =
+    Math.imul(a | 0, 374761393) +
+    Math.imul(b | 0, 668265263) +
+    Math.imul(c | 0, 2147483647);
+  h = (h ^ (h >>> 13)) >>> 0;
+  h = Math.imul(h, 1274126177) >>> 0;
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
 }
 
 function lerp(a, b, t) {
   return a + (b - a) * t;
 }
 
-function clamp(v, min, max) {
-  return v < min ? min : v > max ? max : v;
+function clampNum(v, lo, hi) {
+  return v < lo ? lo : v > hi ? hi : v;
 }
 
-function noise3D(x, y, z) {
-  const ix = Math.floor(x);
-  const iy = Math.floor(y);
-  const iz = Math.floor(z);
-  const fx = smoothstep(x - ix);
-  const fy = smoothstep(y - iy);
-  const fz = smoothstep(z - iz);
-
-  const n000 = hash3(ix, iy, iz);
-  const n100 = hash3(ix + 1, iy, iz);
-  const n010 = hash3(ix, iy + 1, iz);
-  const n110 = hash3(ix + 1, iy + 1, iz);
-  const n001 = hash3(ix, iy, iz + 1);
-  const n101 = hash3(ix + 1, iy, iz + 1);
-  const n011 = hash3(ix, iy + 1, iz + 1);
-  const n111 = hash3(ix + 1, iy + 1, iz + 1);
-
-  const nx00 = lerp(n000, n100, fx);
-  const nx10 = lerp(n010, n110, fx);
-  const nx01 = lerp(n001, n101, fx);
-  const nx11 = lerp(n011, n111, fx);
-  const nxy0 = lerp(nx00, nx10, fy);
-  const nxy1 = lerp(nx01, nx11, fy);
-  return lerp(nxy0, nxy1, fz);
+function createFallbackTexture(THREE, r, g, b, srgb = false) {
+  const data = new Uint8Array([r, g, b, 255, r, g, b, 255, r, g, b, 255, r, g, b, 255]);
+  const tex = new THREE.DataTexture(data, 2, 2);
+  tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.needsUpdate = true;
+  return tex;
 }
-
-function fbm3D(x, y, z, octaves = 3) {
-  let value = 0;
-  let amp = 0.5;
-  let freq = 1;
-  let norm = 0;
-  for (let i = 0; i < octaves; i++) {
-    value += amp * noise3D(x * freq, y * freq, z * freq);
-    norm += amp;
-    freq *= 2.07;
-    amp *= 0.5;
-  }
-  return value / norm;
-}
-
-function ridge3D(x, y, z) {
-  const n = fbm3D(x, y, z, 3);
-  return 1.0 - Math.abs(n * 2.0 - 1.0);
-}
-
-const SECTION_DEFS = [
-  { name: 'Open Coast', start: 0, end: 450 },
-  { name: 'Sea Stacks', start: 450, end: 1000 },
-  { name: 'Coastal Bridges', start: 1000, end: 1450 },
-  { name: 'Canyon Narrows', start: 1450, end: 1850 }
-];
-const CYCLE_LENGTH = 1850;
 
 /**
- * Creates the sunlit coastal 3D environment: sky dome, animated ocean shader,
- * lighting/shadow rig, sculpted rock cliffs, pines, coastal bridges, wind streaks,
- * and guaranteed-solvable infinite chunk generator.
+ * Computes the TSL procedural 4-octave Gerstner-like rolling ocean surface height
+ * in strictly world-space XZ so waves never slide or pop while flying at 305 m/s.
  */
-export function createEnvironment(THREE, scene, textures = {}, config = {}) {
-  const W = {
-    OCEAN_Y: 0,
-    ALTITUDE: 16,
-    FORWARD_SPEED: 82,
-    CORRIDOR_HALF_WIDTH: 38,
-    JET_MAX_X: 33,
-    CHUNK_LENGTH: 160,
-    VISIBLE_CHUNKS_AHEAD: 7,
-    CHUNKS_BEHIND: 1,
-    MAX_LATERAL_SPEED: 31,
-    FOG_NEAR: 180,
-    FOG_FAR: 920,
-    ...DEFAULT_WORLD,
-    ...(config && (config.WORLD || config))
+function buildWaterMaterial(THREE, textures, fallbackNormal, fallbackFoam) {
+  const waterNormalTex = textures.waterNormal || fallbackNormal;
+  const foamTex = textures.foamMap || fallbackFoam;
+
+  const uTime = uniform(0);
+  const uWaveHeight = uniform(1.0);
+  const uWaveSpeed = uniform(1.1);
+  const uWaterDeep = uniform(new THREE.Color(0x063d68));
+  const uWaterShallow = uniform(new THREE.Color(0x1493a8));
+  const uWaterHighlight = uniform(new THREE.Color(0x52c7cc));
+  const uWaterFoam = uniform(new THREE.Color(0xf6fbfd));
+  const uWaterGlint = uniform(new THREE.Color(0xffe6b0));
+  const uSkyHorizon = uniform(new THREE.Color(0xf9dfc0));
+  const uSkyZenith = uniform(new THREE.Color(0x155ca8));
+  const uSunDir = uniform(new THREE.Vector3(0.56, 0.34, -0.75).normalize());
+  const uSunColor = uniform(new THREE.Color(0xffe6b5));
+  const uSunGlow = uniform(new THREE.Color(0xffb366));
+  const uFogColor = uniform(new THREE.Color(0xe8d9c4));
+  const uFogNear = uniform(210);
+    const uFogFar = uniform(900);
+    const uFresnelPower = uniform(3.2);
+    const uWaterRoughness = uniform(0.14);
+    const uOceanOffset = uniform(new THREE.Vector2(0, 0));
+  const uDuskCool = uniform(0.0);
+
+  // Four directional ocean swells with wavelengths >= 24m (clean Nyquist on ~11m vertex grid)
+  const d1 = vec2(0.84, 0.54);
+  const d2 = vec2(-0.56, 0.83);
+  const d3 = vec2(0.32, -0.95);
+  const d4 = vec2(-0.91, -0.41);
+
+  const evalWaveHeight = (xz, t) => {
+    const p1 = dot(xz, d1).mul(0.056).add(t.mul(1.32));
+    const p2 = dot(xz, d2).mul(0.104).add(t.mul(1.78));
+    const p3 = dot(xz, d3).mul(0.175).add(t.mul(2.35));
+    const p4 = dot(xz, d4).mul(0.248).add(t.mul(2.95));
+
+    // Sharpened Gerstner-like wave crests via slightly peaked sine profile
+    const w1 = sin(p1).mul(0.50).add(sin(p1.mul(2.0).sub(0.5)).mul(0.09));
+    const w2 = sin(p2).mul(0.28).add(sin(p2.mul(2.0).sub(0.4)).mul(0.06));
+    const w3 = sin(p3).mul(0.15);
+    const w4 = sin(p4).mul(0.09);
+
+    return w1.add(w2).add(w3).add(w4).mul(uWaveHeight);
   };
 
-  const C = {
-    SKY_ZENITH: 0x1e6bb8,
-    SKY_MID: 0x5ca4dc,
-    SKY_HORIZON: 0xdbeeff,
-    SKY_HAZE: 0xeef5f8,
-    SUN_WARM: 0xfff1cc,
-    SUN_GLOW: 0xffd28a,
-    FOG: 0xcbe3f4,
-    OCEAN_DEEP: 0x0b3d66,
-    OCEAN_MID: 0x14648f,
-    OCEAN_SHALLOW: 0x2a9fb4,
-    OCEAN_FOAM: 0xf0f8fc,
-    CLIFF_WARM: 0xb99d7a,
-    CLIFF_OCHRE: 0x9e7e5d,
-    CLIFF_SLATE: 0x6f777c,
-    CLIFF_DARK: 0x4b5156,
-    CLIFF_CREVICE: 0x353b40,
-    CLIFF_SAND: 0xdac8a8,
-    FOLIAGE_DARK: 0x355331,
-    FOLIAGE_MID: 0x4d7341,
-    FOLIAGE_BRIGHT: 0x6b8e4e,
-    FOLIAGE_DRY: 0x8d8e5a,
-    CONCRETE_LIGHT: 0xc8c7c1,
-    CONCRETE_WEATHERED: 0x8f908a,
-    STEEL_DARK: 0x46515a,
-    WARNING_STRIPE: 0xe25a34,
-    ...DEFAULT_COLORS,
-    ...(config && config.COLORS)
+  // Evaluate analytic wave slopes in world XZ (matches displaced geometry smoothly)
+  const evalWaveSlope = (xz, t) => {
+    const p1 = dot(xz, d1).mul(0.056).add(t.mul(1.32));
+    const p2 = dot(xz, d2).mul(0.104).add(t.mul(1.78));
+    const p3 = dot(xz, d3).mul(0.175).add(t.mul(2.35));
+    const p4 = dot(xz, d4).mul(0.248).add(t.mul(2.95));
+
+    const c1 = cos(p1).mul(0.0280).add(cos(p1.mul(2.0).sub(0.5)).mul(0.0101));
+    const c2 = cos(p2).mul(0.0291).add(cos(p2.mul(2.0).sub(0.4)).mul(0.0125));
+    const c3 = cos(p3).mul(0.0262);
+    const c4 = cos(p4).mul(0.0223);
+
+    const sx = d1.x.mul(c1).add(d2.x.mul(c2)).add(d3.x.mul(c3)).add(d4.x.mul(c4)).mul(uWaveHeight);
+    const sz = d1.y.mul(c1).add(d2.y.mul(c2)).add(d3.y.mul(c3)).add(d4.y.mul(c4)).mul(uWaveHeight);
+    return vec2(sx, sz);
   };
 
-  const sunDir = new THREE.Vector3(0.36, 0.34, -0.86).normalize();
-  const fogColor = new THREE.Color(C.FOG);
-  const horizonColor = new THREE.Color(C.SKY_HORIZON);
-  const zenithColor = new THREE.Color(C.SKY_ZENITH);
-  const midSkyColor = new THREE.Color(C.SKY_MID);
-  const sunWarmColor = new THREE.Color(C.SUN_WARM);
-  const sunGlowColor = new THREE.Color(C.SUN_GLOW);
+  // World-space XZ computed from local plane coords + snapped offset uniform
+  const worldXZVertex = positionLocal.xz.add(uOceanOffset);
+  const tScaled = uTime.mul(uWaveSpeed);
 
-  // Scene background and atmospheric distance haze
-  scene.background = fogColor.clone();
-  scene.fog = new THREE.Fog(fogColor, W.FOG_NEAR, W.FOG_FAR);
+  // Subtle distance attenuation so distant waves merge cleanly into calm horizon
+  const distToCamVert = length(worldXZVertex.sub(cameraPosition.xz));
+  const waveAtten = float(1.0).sub(smoothstep(float(280.0), float(760.0), distToCamVert));
+  const dispY = evalWaveHeight(worldXZVertex, tScaled).mul(waveAtten);
 
-  const ownedGeometries = [];
-  const ownedMaterials = [];
-  const trackGeo = (g) => {
-    ownedGeometries.push(g);
-    return g;
-  };
-  const trackMat = (m) => {
-    ownedMaterials.push(m);
-    return m;
-  };
+  // Slight horizontal Gerstner chop for organic rolling crests
+  const chopX = sin(dot(worldXZVertex, d1).mul(0.056).add(tScaled.mul(1.32)))
+    .mul(uWaveHeight)
+    .mul(0.32)
+    .mul(waveAtten);
+  const chopZ = sin(dot(worldXZVertex, d2).mul(0.104).add(tScaled.mul(1.78)))
+    .mul(uWaveHeight)
+    .mul(0.28)
+    .mul(waveAtten);
 
-  // Root container for chunks
-  const worldGroup = new THREE.Group();
-  scene.add(worldGroup);
-
-  // =========================================================================
-  // 1. SUNLIT SKY DOME
-  // =========================================================================
-  const skyUniforms = {
-    uSunDir: { value: sunDir.clone() },
-    uZenithColor: { value: zenithColor.clone() },
-    uMidSkyColor: { value: midSkyColor.clone() },
-    uHorizonColor: { value: horizonColor.clone() },
-    uFogColor: { value: fogColor.clone() },
-    uSunColor: { value: sunWarmColor.clone() },
-    uSunGlowColor: { value: sunGlowColor.clone() },
-    uTime: { value: 0 }
-  };
-
-  const skyMat = trackMat(
-    new THREE.ShaderMaterial({
-      name: 'CoastalSkyShader',
-      side: THREE.BackSide,
-      depthWrite: false,
-      fog: false,
-      uniforms: skyUniforms,
-      vertexShader: /* glsl */ `
-        varying vec3 vDir;
-        void main() {
-          vec4 worldPos = vec4(position, 1.0);
-          vDir = normalize(position);
-          gl_Position = projectionMatrix * modelViewMatrix * worldPos;
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        uniform vec3 uSunDir;
-        uniform vec3 uZenithColor;
-        uniform vec3 uMidSkyColor;
-        uniform vec3 uHorizonColor;
-        uniform vec3 uFogColor;
-        uniform vec3 uSunColor;
-        uniform vec3 uSunGlowColor;
-        uniform float uTime;
-        varying vec3 vDir;
-
-        float hash21(vec2 p) {
-          p = fract(p * vec2(127.1, 311.7));
-          p += dot(p, p + 34.5);
-          return fract(p.x * p.y);
-        }
-
-        float vnoise(vec2 p) {
-          vec2 i = floor(p);
-          vec2 f = fract(p);
-          f = f * f * (3.0 - 2.0 * f);
-          float a = hash21(i);
-          float b = hash21(i + vec2(1.0, 0.0));
-          float c = hash21(i + vec2(0.0, 1.0));
-          float d = hash21(i + vec2(1.0, 1.0));
-          return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
-        }
-
-        float fbm2(vec2 p) {
-          float s = 0.0;
-          float a = 0.5;
-          mat2 r = mat2(0.80, -0.60, 0.60, 0.80);
-          for (int i = 0; i < 4; i++) {
-            s += a * vnoise(p);
-            p = r * p * 2.05 + vec2(13.1, 7.3);
-            a *= 0.5;
-          }
-          return s;
-        }
-
-        void main() {
-          vec3 dir = normalize(vDir);
-          float h = dir.y;
-          float hPos = max(h, 0.0);
-
-          // Rich cerulean zenith -> azure mid -> luminous coastal horizon
-          vec3 col = mix(uHorizonColor, uMidSkyColor, pow(hPos, 0.42));
-          col = mix(col, uZenithColor, smoothstep(0.16, 0.85, hPos));
-
-          // Soft warm coastal haze band near the horizon toward the sun azimuth
-          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-          float horizonBand = exp(-abs(h) * 8.5);
-          col = mix(col, mix(uFogColor, uSunGlowColor, 0.34), horizonBand * (0.28 + 0.42 * pow(sunDot, 2.0)));
-
-          // High-altitude sunlit cirrus cloud wisps
-          if (h > 0.025) {
-            vec2 cloudUv = dir.xz / (h + 0.14);
-            vec2 drift = vec2(uTime * 0.008, uTime * 0.014);
-            float c1 = fbm2(cloudUv * 0.95 + drift);
-            float c2 = fbm2(cloudUv * 2.15 - drift * 0.55 + vec2(4.2, -1.7));
-            float wisp = smoothstep(0.50, 0.82, c1 * 0.72 + c2 * 0.36);
-            float cloudFade = smoothstep(0.025, 0.18, h) * (1.0 - smoothstep(0.72, 0.99, h));
-            vec3 cloudCol = mix(vec3(0.95, 0.98, 1.0), uSunColor, 0.25 + 0.45 * pow(sunDot, 3.0));
-            col = mix(col, cloudCol, wisp * cloudFade * 0.46);
-          }
-
-          // Subtle lower hemisphere mist reflection
-          if (h < 0.0) {
-            col = mix(uFogColor, vec3(0.14, 0.40, 0.56), smoothstep(0.0, -0.45, h));
-          }
-
-          // Atmospheric Mie scattering halo + crisp sun disc
-          float glowWide = pow(sunDot, 10.0) * 0.26;
-          float glowMid = pow(sunDot, 64.0) * 0.52;
-          float disc = smoothstep(0.9972, 0.9990, sunDot);
-          col += uSunGlowColor * (glowWide + glowMid);
-          col = mix(col, uSunColor * 1.35, clamp(disc, 0.0, 1.0));
-
-          gl_FragColor = vec4(col, 1.0);
-        }
-      `
-    })
+  const displacedPos = vec3(
+    positionLocal.x.add(chopX),
+    positionLocal.y.add(dispY),
+    positionLocal.z.add(chopZ)
   );
 
-  const skyGeo = trackGeo(new THREE.SphereGeometry(1150, 40, 24));
-  const skyMesh = new THREE.Mesh(skyGeo, skyMat);
-  skyMesh.frustumCulled = false;
-  skyMesh.renderOrder = -10;
-  scene.add(skyMesh);
-
-  // =========================================================================
-  // 2. ANIMATED SUNLIT OCEAN
-  // =========================================================================
-  const hasWaterNormal = Boolean(textures && textures.waterNormal);
-  if (hasWaterNormal) {
-    textures.waterNormal.wrapS = THREE.RepeatWrapping;
-    textures.waterNormal.wrapT = THREE.RepeatWrapping;
-  }
-
-  const oceanUniforms = {
-    uTime: { value: 0 },
-    uSunDir: { value: sunDir.clone() },
-    uDeepColor: { value: new THREE.Color(C.OCEAN_DEEP) },
-    uMidColor: { value: new THREE.Color(C.OCEAN_MID) },
-    uShallowColor: { value: new THREE.Color(C.OCEAN_SHALLOW) },
-    uFoamColor: { value: new THREE.Color(C.OCEAN_FOAM) },
-    uSkyHorizon: { value: horizonColor.clone() },
-    uSkyZenith: { value: zenithColor.clone() },
-    uFogColor: { value: fogColor.clone() },
-    uFogNear: { value: W.FOG_NEAR },
-    uFogFar: { value: W.FOG_FAR },
-    uSunColor: { value: sunWarmColor.clone() },
-    uWaterNormal: { value: hasWaterNormal ? textures.waterNormal : null },
-    uHasNormalMap: { value: hasWaterNormal ? 1.0 : 0.0 }
-  };
-
-  const oceanMat = trackMat(
-    new THREE.ShaderMaterial({
-      name: 'CoastalOceanShader',
-      uniforms: oceanUniforms,
-      vertexShader: /* glsl */ `
-        varying vec3 vWorldPos;
-        void main() {
-          vec4 worldPos = modelMatrix * vec4(position, 1.0);
-          vWorldPos = worldPos.xyz;
-          gl_Position = projectionMatrix * viewMatrix * worldPos;
-        }
-      `,
-      fragmentShader: /* glsl */ `
-        uniform float uTime;
-        uniform vec3 uSunDir;
-        uniform vec3 uDeepColor;
-        uniform vec3 uMidColor;
-        uniform vec3 uShallowColor;
-        uniform vec3 uFoamColor;
-        uniform vec3 uSkyHorizon;
-        uniform vec3 uSkyZenith;
-        uniform vec3 uFogColor;
-        uniform float uFogNear;
-        uniform float uFogFar;
-        uniform vec3 uSunColor;
-        uniform sampler2D uWaterNormal;
-        uniform float uHasNormalMap;
-        varying vec3 vWorldPos;
-
-        vec3 analyticNormal(vec2 p, float t) {
-          float wx = 0.0;
-          float wz = 0.0;
-          // 4 directional wave harmonics for smooth organic swells
-          float p1 = dot(p, vec2(0.065, 0.092)) + t * 1.15;
-          float p2 = dot(p, vec2(-0.11, 0.072)) + t * 1.52;
-          float p3 = dot(p, vec2(0.18, -0.14)) + t * 2.10;
-          float p4 = dot(p, vec2(-0.27, -0.21)) + t * 2.65;
-          float c1 = cos(p1), c2 = cos(p2), c3 = cos(p3), c4 = cos(p4);
-          wx += c1 * 0.048 + c2 * -0.042 + c3 * 0.028 + c4 * -0.020;
-          wz += c1 * 0.068 + c2 * 0.028 + c3 * -0.022 + c4 * -0.016;
-          return normalize(vec3(-wx, 1.0, -wz));
-        }
-
-        void main() {
-          vec3 viewVec = cameraPosition - vWorldPos;
-          float dist = length(viewVec);
-          vec3 V = viewVec / max(dist, 0.0001);
-          vec3 L = normalize(uSunDir);
-
-          vec2 wp = vWorldPos.xz;
-          float t = uTime;
-
-          // Fade fine normal detail with distance to keep distant water silky & alias-free
-          float detailFade = 1.0 - smoothstep(140.0, 720.0, dist);
-          vec3 N = analyticNormal(wp, t);
-
-          if (uHasNormalMap > 0.5) {
-            vec2 uv1 = wp * 0.0115 + vec2(t * 0.016, t * 0.022);
-            vec2 uv2 = wp * 0.0245 + vec2(-t * 0.023, t * 0.014);
-            vec3 n1 = texture2D(uWaterNormal, uv1).xyz * 2.0 - 1.0;
-            vec3 n2 = texture2D(uWaterNormal, uv2).xyz * 2.0 - 1.0;
-            // Convert tangent-space wave normals (x, y, z) -> world (x, z, y)
-            vec2 texSlope = (n1.xy * 0.58 + n2.xy * 0.42) * (0.28 + 0.52 * detailFade);
-            N = normalize(vec3(N.x + texSlope.x, N.y, N.z + texSlope.y));
-          }
-
-          float NdotV = max(dot(N, V), 0.001);
-          float fresnel = clamp(0.03 + 0.97 * pow(1.0 - NdotV, 4.2), 0.0, 1.0);
-
-          // Rich sapphire -> turquoise depth gradient + slight coastal turquoise near corridor edges
-          float coastProx = smoothstep(26.0, 95.0, abs(vWorldPos.x));
-          vec3 waterBase = mix(uDeepColor, uMidColor, smoothstep(0.05, 0.72, 1.0 - NdotV));
-          waterBase = mix(waterBase, uShallowColor, coastProx * 0.42 + (1.0 - NdotV) * 0.16);
-
-          // Subtle subsurface wave-crest turquoise glow when sunlit
-          float crestHeight = clamp((N.x * 0.6 + N.z * 0.8) * 1.8 + 0.25, 0.0, 1.0);
-          float backScatter = pow(max(dot(V, -L), 0.0), 3.0) * crestHeight;
-          waterBase += uShallowColor * backScatter * 0.38;
-
-          // Sky reflection
-          vec3 R = reflect(-V, N);
-          vec3 skyRefl = mix(uSkyHorizon, uSkyZenith, smoothstep(0.0, 0.65, max(R.y, 0.0)));
-          vec3 col = mix(waterBase, skyRefl, fresnel * 0.74);
-
-          // Dual-lobe shimmering golden sun glitter path ahead
-          vec3 H = normalize(L + V);
-          float NdotH = max(dot(N, H), 0.0);
-          float specBroad = pow(NdotH, 48.0) * 0.46;
-          float specSparkle = pow(NdotH, 320.0) * 1.65;
-          col += uSunColor * (specBroad + specSparkle);
-
-          // Subtle sunlit white micro-foam streaks on steeper ripple peaks
-          float waveCrest = smoothstep(0.095, 0.175, length(N.xz));
-          float streakNoise = sin(wp.x * 0.14 + wp.y * 0.08 + t * 1.8) * 0.5 + 0.5;
-          float foamAmt = waveCrest * smoothstep(0.45, 0.85, streakNoise) * detailFade * 0.28;
-          col = mix(col, uFoamColor, foamAmt);
-
-          // Soft atmospheric distance fog matching scene.fog
-          float fogFactor = smoothstep(uFogNear, uFogFar, dist);
-          col = mix(col, uFogColor, fogFactor);
-
-          gl_FragColor = vec4(col, 1.0);
-        }
-      `
-    })
+  // Pass exact world XZ and normalized crest height cleanly to fragment stage
+  const vWorldPos = varying(
+    vec3(worldXZVertex.x.add(chopX), dispY, worldXZVertex.y.add(chopZ)),
+    'vWaterWorldPos'
   );
+  const vCrest = varying(dispY, 'vWaterCrest');
 
-  const oceanGeo = trackGeo(new THREE.PlaneGeometry(2400, 2400, 1, 1));
-  oceanGeo.rotateX(-Math.PI / 2);
-  const oceanMesh = new THREE.Mesh(oceanGeo, oceanMat);
-  oceanMesh.position.set(0, W.OCEAN_Y, -760);
-  oceanMesh.frustumCulled = false;
-  oceanMesh.renderOrder = -2;
-  scene.add(oceanMesh);
+  const colorNode = Fn(() => {
+    const wxz = vWorldPos.xz;
+    const viewVec = cameraPosition.sub(vWorldPos);
+    const dist = length(viewVec);
+    const V = normalize(viewVec);
+    const L = normalize(uSunDir);
 
-  // =========================================================================
-  // 3. LIGHTING & SOFT SHADOW RIG
-  // =========================================================================
-  const hemiLight = new THREE.HemisphereLight(0xb8e4ff, 0x3596aa, 1.3);
-  scene.add(hemiLight);
+    // Distance fade to prevent high-frequency shimmer past mid-range
+    const detailFade = float(1.0).sub(smoothstep(float(140.0), float(640.0), dist));
+    const microFade = float(1.0).sub(smoothstep(float(40.0), float(290.0), dist));
 
-  const sunLight = new THREE.DirectionalLight(C.SUN_WARM, 2.38);
-  sunLight.position.copy(sunDir).multiplyScalar(140);
-  sunLight.castShadow = true;
-  sunLight.shadow.mapSize.set(1024, 1024);
-  sunLight.shadow.camera.near = 15;
-  sunLight.shadow.camera.far = 310;
-  sunLight.shadow.camera.left = -68;
-  sunLight.shadow.camera.right = 68;
-  sunLight.shadow.camera.top = 95;
-  sunLight.shadow.camera.bottom = -85;
-  sunLight.shadow.bias = -0.0005;
-  sunLight.shadow.normalBias = 0.08;
-  sunLight.target.position.set(0, 0, -50);
-  scene.add(sunLight);
-  scene.add(sunLight.target);
+    // Analytic rolling wave slope
+    const baseSlope = evalWaveSlope(wxz, tScaled).mul(1.65);
 
-  const fillLight = new THREE.DirectionalLight(0xa3d7ff, 0.84);
-  fillLight.position.set(-0.68, 0.36, 0.63).normalize().multiplyScalar(120);
-  scene.add(fillLight);
+    // 4 counter-rotating scrolling procedural normal map layers in WORLD SPACE (zero grid!)
+    const uvA = wxz.mul(0.0145).add(vec2(tScaled.mul(0.022), tScaled.mul(0.016)));
+    const uvB = vec2(
+      wxz.x.mul(0.80).sub(wxz.y.mul(0.60)),
+      wxz.x.mul(0.60).add(wxz.y.mul(0.80))
+    ).mul(0.028).add(vec2(tScaled.mul(-0.031), tScaled.mul(0.024)));
+    const uvC = vec2(
+      wxz.x.mul(-0.62).sub(wxz.y.mul(0.78)),
+      wxz.x.mul(0.78).sub(wxz.y.mul(0.62))
+    ).mul(0.056).add(vec2(tScaled.mul(0.042), tScaled.mul(-0.038)));
+    const uvD = wxz.mul(0.118).add(vec2(tScaled.mul(-0.055), tScaled.mul(-0.048)));
 
-  // =========================================================================
-  // 4. SHARED MATERIALS & PROCEDURAL ROCK / TREE / BRIDGE ARCHETYPES
-  // =========================================================================
-  if (textures.rockMap) {
-    textures.rockMap.wrapS = THREE.RepeatWrapping;
-    textures.rockMap.wrapT = THREE.RepeatWrapping;
-    textures.rockMap.repeat.set(1.2, 1.2);
-  }
-  if (textures.rockBump) {
-    textures.rockBump.wrapS = THREE.RepeatWrapping;
-    textures.rockBump.wrapT = THREE.RepeatWrapping;
-    textures.rockBump.repeat.set(1.2, 1.2);
-  }
-  if (textures.rockRoughness) {
-    textures.rockRoughness.wrapS = THREE.RepeatWrapping;
-    textures.rockRoughness.wrapT = THREE.RepeatWrapping;
-    textures.rockRoughness.repeat.set(1.2, 1.2);
-  }
-  if (textures.bridgeMap) {
-    textures.bridgeMap.wrapS = THREE.RepeatWrapping;
-    textures.bridgeMap.wrapT = THREE.RepeatWrapping;
-    textures.bridgeMap.repeat.set(3, 1);
-  }
-  if (textures.bridgeBump) {
-    textures.bridgeBump.wrapS = THREE.RepeatWrapping;
-    textures.bridgeBump.wrapT = THREE.RepeatWrapping;
-    textures.bridgeBump.repeat.set(3, 1);
-  }
+    const nA = texture(waterNormalTex, uvA).rgb.mul(2.0).sub(1.0);
+    const nB = texture(waterNormalTex, uvB).rgb.mul(2.0).sub(1.0);
+    const nC = texture(waterNormalTex, uvC).rgb.mul(2.0).sub(1.0);
+    const nD = texture(waterNormalTex, uvD).rgb.mul(2.0).sub(1.0);
 
-  const rockMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: 0xffffff,
-      vertexColors: true,
-      roughness: 0.88,
-      metalness: 0.01,
-      flatShading: true,
-      map: textures.rockMap || null,
-      bumpMap: textures.rockBump || null,
-      bumpScale: textures.rockBump ? 0.3 : 0,
-      roughnessMap: textures.rockRoughness || null
-    })
-  );
+    const rippleXY = nA.xy.mul(0.38)
+      .add(nB.xy.mul(0.34))
+      .add(nC.xy.mul(0.24).mul(detailFade))
+      .add(nD.xy.mul(0.18).mul(microFade));
 
-  // Brighten vertex colors when multiplied against rockMap so cliffs read as sunlit Mediterranean limestone
-  const rockColorBoost = textures.rockMap ? 1.38 : 1.06;
+    const chopAmp = float(0.28).add(uWaterRoughness.mul(0.85));
+    const nx = baseSlope.x.negate().add(rippleXY.x.mul(chopAmp));
+    const nz = baseSlope.y.negate().add(rippleXY.y.mul(chopAmp));
+    const N = normalize(vec3(nx, float(1.0), nz));
 
-  const colWet = new THREE.Color(C.CLIFF_DARK);
-  const colDamp = new THREE.Color(C.CLIFF_SLATE);
-  const colSlate = new THREE.Color(0x9ca4a8);
-  const colWarm = new THREE.Color(0xd9c2a2);
-  const colOchre = new THREE.Color(0xc4a47e);
-  const colSand = new THREE.Color(0xeadbc0);
-  const colGrassA = new THREE.Color(C.FOLIAGE_MID);
-  const colGrassB = new THREE.Color(C.FOLIAGE_BRIGHT);
+    // Energy-conserving Schlick Fresnel
+    const NdotV = clamp(dot(N, V), float(0.0), float(1.0));
+    const f0 = mix(float(0.06), float(0.028), clamp(uWaterRoughness.mul(4.0), float(0.0), float(1.0)));
+    const fresnel = f0.add(
+      float(1.0).sub(f0).mul(pow(max(float(1.0).sub(NdotV), float(0.0001)), uFresnelPower))
+    );
 
-  function paintRockGeometry(geo, seed, topGrass = true, wetBandHeight = 0.085) {
-    const nonIdx = geo.index ? geo.toNonIndexed() : geo;
-    nonIdx.computeVertexNormals();
-    const pos = nonIdx.attributes.position;
-    const norm = nonIdx.attributes.normal;
-    const uvAttr = new Float32Array(pos.count * 2);
-    const colors = new Float32Array(pos.count * 3);
-    const tmp = new THREE.Color();
-    const strataTmp = new THREE.Color();
+    // Rich deep-to-shallow ocean body absorption + crest subsurface turquoise/emerald/copper scatter
+    const crestNorm = clamp(vCrest.div(max(uWaveHeight, float(0.2))).mul(0.55).add(0.45), float(0.0), float(1.0));
+    const bodyBase = mix(uWaterDeep, uWaterShallow, pow(max(crestNorm, float(0.0001)), float(1.45)).mul(0.78));
 
-    for (let i = 0; i < pos.count; i += 3) {
-      // Flat facet average for crisp painterly rock planes
-      const cx = (pos.getX(i) + pos.getX(i + 1) + pos.getX(i + 2)) / 3;
-      const cy = (pos.getY(i) + pos.getY(i + 1) + pos.getY(i + 2)) / 3;
-      const cz = (pos.getZ(i) + pos.getZ(i + 1) + pos.getZ(i + 2)) / 3;
-      const nx = (norm.getX(i) + norm.getX(i + 1) + norm.getX(i + 2)) / 3;
-      const ny = (norm.getY(i) + norm.getY(i + 1) + norm.getY(i + 2)) / 3;
-      const nz = (norm.getZ(i) + norm.getZ(i + 1) + norm.getZ(i + 2)) / 3;
+    // Subsurface glow when looking across wave crests back toward sun
+    const backLight = pow(max(dot(V, L.negate()), float(0.0001)), float(3.2));
+    const sunThroughCrest = pow(max(crestNorm, float(0.0001)), float(2.2))
+      .mul(float(0.42).add(backLight.mul(0.75)))
+      .mul(max(dot(N, L).mul(0.45).add(0.55), float(0.0)));
+    const subColor = mix(
+      mix(uWaterShallow, uWaterHighlight, float(0.68)),
+      vec3(0.04, 0.44, 0.78),
+      uDuskCool.mul(0.85)
+    );
+    const deepTint = mix(bodyBase, vec3(0.008, 0.038, 0.135), uDuskCool.mul(0.82));
+    const waterBody = deepTint.add(subColor.mul(sunThroughCrest).mul(mix(float(0.62), float(0.68), uDuskCool)));
 
-      // Seamless per-triangle dominant-axis planar UVs (zero atan2 wrap seam!)
-      const ax = Math.abs(nx);
-      const ay = Math.abs(ny);
-      const az = Math.abs(nz);
-      for (let k = 0; k < 3; k++) {
-        const vx = pos.getX(i + k);
-        const vy = pos.getY(i + k);
-        const vz = pos.getZ(i + k);
-        if (ay >= ax && ay >= az) {
-          uvAttr[(i + k) * 2] = vx * 0.65;
-          uvAttr[(i + k) * 2 + 1] = vz * 0.65;
-        } else if (ax >= az) {
-          uvAttr[(i + k) * 2] = vz * 0.62;
-          uvAttr[(i + k) * 2 + 1] = vy * 1.15;
-        } else {
-          uvAttr[(i + k) * 2] = vx * 0.62;
-          uvAttr[(i + k) * 2 + 1] = vy * 1.15;
-        }
-      }
+    // Reflected sky dome gradient (deep glassy sapphire-cyan-indigo in dusk_skyline!)
+    const R = normalize(reflect(V.negate(), N));
+    const reflElev = clamp(R.y, float(0.0), float(1.0));
+    const reflSkyDay = mix(uSkyHorizon, uSkyZenith, pow(max(reflElev, float(0.0001)), float(0.58)));
+    const reflSkyDusk = mix(
+      vec3(0.03, 0.18, 0.46),
+      vec3(0.11, 0.06, 0.32),
+      pow(max(reflElev, float(0.0001)), float(0.65))
+    ).add(vec3(0.03, 0.28, 0.44).mul(pow(max(float(1.0).sub(reflElev), float(0.0001)), float(2.6))).mul(0.48));
+    const reflSkyBase = mix(reflSkyDay, reflSkyDusk, uDuskCool.mul(0.95));
+    const reflSunDot = max(dot(R, L), float(0.0));
+    const reflMie = pow(max(reflSunDot, float(0.0001)), mix(float(7.5), float(26.0), uDuskCool))
+      .mul(mix(float(0.68), float(0.16), uDuskCool));
+    const reflColor = reflSkyBase.add(uSunGlow.mul(reflMie));
 
-      const yNorm = clamp(cy, 0, 1);
-      const strata = Math.sin(cy * 20.0 + fbm3D(cx * 2.0 + seed, cy * 3.8, cz * 2.0, 2) * 3.0);
-      const patch = fbm3D(cx * 1.8 + seed * 1.7, cy * 2.0, cz * 1.8 - seed, 2);
+    // Dual-lobe crisp sun glitter path (narrow sapphire-amber sparkle in dusk_skyline, zero tan wash)
+    const sheenPow = mix(float(28.0), float(22.0), clamp(uWaterRoughness.mul(3.5), float(0.0), float(1.0)));
+    const glintPow = mix(float(320.0), float(140.0), clamp(uWaterRoughness.mul(4.5), float(0.0), float(1.0)));
+    const specBroad = pow(max(reflSunDot, float(0.0001)), sheenPow).mul(mix(float(0.55), float(0.10), uDuskCool));
+    const specSharp = pow(max(reflSunDot, float(0.0001)), glintPow).mul(mix(float(2.45), float(1.85), uDuskCool));
+    const duskGlintTint = mix(uWaterGlint, vec3(0.35, 0.82, 1.0), uDuskCool.mul(0.75));
+    const duskCoreTint = mix(uSunColor, vec3(0.82, 0.92, 1.0), uDuskCool.mul(0.55));
+    const sunSpecular = duskGlintTint.mul(specBroad).add(duskCoreTint.mul(specSharp));
 
-      // Sunlit warm coastal limestone & sandstone bands
-      strataTmp.copy(colWarm).lerp(colOchre, clamp(strata * 0.42 + 0.42, 0, 1));
-      if (strata > 0.48) strataTmp.lerp(colSand, 0.42);
-      if (patch > 0.60) strataTmp.lerp(colSlate, (patch - 0.60) * 0.78);
+    // Combine body & Fresnel sky reflection + dual-lobe specular
+    const surfaceCol = mix(waterBody, reflColor, clamp(fresnel.mul(0.92).add(0.08), float(0.0), float(0.92)))
+      .add(sunSpecular.mul(float(0.65).add(detailFade.mul(0.35))));
 
-      tmp.copy(strataTmp);
+    // Lacy scrolling crest foam & crisp wind streaks (anchored in worldXZ!)
+    const fUv1 = wxz.mul(0.032).add(vec2(tScaled.mul(0.038), tScaled.mul(-0.021)));
+    const fUv2 = wxz.mul(0.072).add(vec2(tScaled.mul(-0.029), tScaled.mul(0.034)));
+    const foamSample = texture(foamTex, fUv1).r.mul(0.62).add(texture(foamTex, fUv2).r.mul(0.48));
+    const rippleBoost = clamp(abs(rippleXY.x).add(abs(rippleXY.y)).mul(0.42), float(0.0), float(0.65));
+    const foamMask = smoothstep(
+      float(0.66),
+      float(1.05),
+      crestNorm.mul(0.88).add(foamSample.mul(0.44)).add(rippleBoost.mul(0.28))
+    ).mul(float(0.52).add(detailFade.mul(0.48)));
+    const crestHighlight = mix(surfaceCol, uWaterFoam, foamMask.mul(mix(float(0.62), float(0.38), uDuskCool)));
 
-      // Gentle cool atmospheric tint on steep overhangs (never gloomy/black)
-      if (ny < -0.1) {
-        tmp.lerp(colDamp, clamp(-ny * 0.35, 0, 0.3));
-      }
-
-      // Coastal moss / pine scrub caps on high flat ledges
-      if (topGrass && yNorm > 0.62 && ny > 0.50) {
-        const grassMix = clamp((ny - 0.50) * 2.6, 0, 1) * clamp((yNorm - 0.6) * 4.0, 0, 1);
-        const gCol = patch > 0.5 ? colGrassB : colGrassA;
-        tmp.lerp(gCol, grassMix * 0.85);
-      }
-
-      // Soft wet slate waterline band near ocean surface (yNorm = 0..wetBandHeight)
-      if (yNorm < wetBandHeight * 2.0) {
-        const dampMix = 1.0 - smoothstep(clamp(yNorm / (wetBandHeight * 2.0), 0, 1));
-        tmp.lerp(colDamp, dampMix * 0.48);
-      }
-      if (yNorm < wetBandHeight) {
-        const wetMix = 1.0 - smoothstep(clamp(yNorm / wetBandHeight, 0, 1));
-        tmp.lerp(colWet, wetMix * 0.58);
-      }
-
-      const r = clamp(tmp.r * rockColorBoost, 0, 1);
-      const g = clamp(tmp.g * rockColorBoost, 0, 1);
-      const b = clamp(tmp.b * rockColorBoost, 0, 1);
-
-      for (let k = 0; k < 3; k++) {
-        colors[(i + k) * 3] = r;
-        colors[(i + k) * 3 + 1] = g;
-        colors[(i + k) * 3 + 2] = b;
-      }
-    }
-
-    nonIdx.setAttribute('uv', new THREE.BufferAttribute(uvAttr, 2));
-    nonIdx.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    nonIdx.computeVertexNormals();
-    nonIdx.computeBoundingSphere();
-    return nonIdx;
-  }
-
-  /**
-   * Generates a unit-height (Y: 0..1) and unit-radius (~1.0 at mid-height) sculpted
-   * coastal rock formation with smooth natural strata and organic ridges.
-   */
-  function buildRockArchetype(seed, opts) {
-    const {
-      radialSegs = 16,
-      heightSegs = 10,
-      topRadius = 0.55,
-      baseRadius = 1.15,
-      ridgeAmp = 0.2,
-      shelfAmp = 0.07,
-      squashZ = 1.0,
-      skewX = 0.0,
-      topGrass = true,
-      wetBand = 0.085
-    } = opts;
-
-    const geo = new THREE.CylinderGeometry(topRadius, baseRadius, 1.0, radialSegs, heightSegs, false);
-    geo.translate(0, 0.5, 0);
-
-    const pos = geo.attributes.position;
-    for (let i = 0; i < pos.count; i++) {
-      let x = pos.getX(i);
-      let y = pos.getY(i);
-      let z = pos.getZ(i);
-
-      const angle = Math.atan2(z, x);
-      const rad = Math.hypot(x, z);
-      const yNorm = clamp(y, 0, 1);
-
-      if (rad > 0.001) {
-        const ridge = ridge3D(Math.cos(angle) * 1.25 + seed, yNorm * 2.4 + seed * 0.5, Math.sin(angle) * 1.25 - seed);
-        const coarse = fbm3D(Math.cos(angle) * 0.78 - seed, yNorm * 1.6, Math.sin(angle) * 0.78 + seed, 2);
-        // Subtle natural geological strata ledges (no razor wedges)
-        const shelf = Math.sin(yNorm * Math.PI * 4.2 + coarse * 1.8) * shelfAmp * (1.0 - yNorm * 0.45);
-        const overhang = yNorm > 0.68 && yNorm < 0.9 ? 0.035 * Math.sin((yNorm - 0.68) * 13.0) : 0;
-        const scaleR = 0.88 + ridge * ridgeAmp + (coarse - 0.5) * 0.18 + shelf + overhang;
-
-        x = (x / rad) * rad * scaleR;
-        z = (z / rad) * rad * scaleR * squashZ;
-      }
-
-      // Slight organic crown height variation (keep bottom grounded cleanly at 0)
-      if (yNorm > 0.92) {
-        const crownBump = (fbm3D(x * 1.5 + seed, 2.0, z * 1.5 - seed, 2) - 0.5) * 0.10;
-        y += crownBump;
-      } else if (yNorm > 0.05) {
-        y += (noise3D(x * 1.9, yNorm * 3.4 + seed, z * 1.9) - 0.5) * 0.02;
-      }
-
-      // Subtle lean/asymmetry
-      x += skewX * yNorm * yNorm;
-
-      pos.setXYZ(i, x, Math.max(0, y), z);
-    }
-
-    const sculpted = paintRockGeometry(geo, seed, topGrass, wetBand);
-    geo.dispose();
-    return trackGeo(sculpted);
-  }
-
-  // 4 sea stack / spire archetypes (sculpted organic silhouettes)
-  const stackGeos = [
-    buildRockArchetype(11.3, { radialSegs: 15, heightSegs: 10, topRadius: 0.46, baseRadius: 1.12, ridgeAmp: 0.21, shelfAmp: 0.075, skewX: 0.12, wetBand: 0.075 }),
-    buildRockArchetype(27.8, { radialSegs: 16, heightSegs: 10, topRadius: 0.60, baseRadius: 1.16, ridgeAmp: 0.18, shelfAmp: 0.085, squashZ: 0.88, skewX: -0.10, wetBand: 0.07 }),
-    buildRockArchetype(43.1, { radialSegs: 14, heightSegs: 10, topRadius: 0.38, baseRadius: 1.08, ridgeAmp: 0.23, shelfAmp: 0.065, squashZ: 1.10, skewX: 0.06, wetBand: 0.08 }),
-    buildRockArchetype(59.4, { radialSegs: 16, heightSegs: 9, topRadius: 0.68, baseRadius: 1.20, ridgeAmp: 0.17, shelfAmp: 0.08, squashZ: 0.94, skewX: -0.05, wetBand: 0.085 })
-  ];
-
-  // 2 coastal island / mesa archetypes (broad terraced green-capped plateaus)
-  const islandGeos = [
-    buildRockArchetype(73.6, { radialSegs: 18, heightSegs: 8, topRadius: 0.74, baseRadius: 1.32, ridgeAmp: 0.16, shelfAmp: 0.06, squashZ: 1.18, topGrass: true, wetBand: 0.10 }),
-    buildRockArchetype(91.2, { radialSegs: 17, heightSegs: 8, topRadius: 0.64, baseRadius: 1.28, ridgeAmp: 0.19, shelfAmp: 0.07, squashZ: 0.84, skewX: 0.08, topGrass: true, wetBand: 0.095 })
-  ];
-
-  // 2 sculpted fjord/headland cliff wall archetypes
-  const cliffGeos = [
-    buildRockArchetype(117.5, { radialSegs: 18, heightSegs: 10, topRadius: 0.80, baseRadius: 1.24, ridgeAmp: 0.19, shelfAmp: 0.075, squashZ: 1.28, topGrass: true, wetBand: 0.05 }),
-    buildRockArchetype(139.9, { radialSegs: 16, heightSegs: 10, topRadius: 0.70, baseRadius: 1.26, ridgeAmp: 0.22, shelfAmp: 0.085, squashZ: 1.20, skewX: -0.12, topGrass: true, wetBand: 0.045 })
-  ];
-
-  // Surf foam ring texture & material around rock bases
-  const foamRingCanvas = (() => {
-    if (typeof document === 'undefined') return null;
-    const c = document.createElement('canvas');
-    c.width = 128;
-    c.height = 128;
-    const ctx = c.getContext('2d');
-    if (!ctx) return null;
-    const grad = ctx.createRadialGradient(64, 64, 28, 64, 64, 58);
-    grad.addColorStop(0.0, 'rgba(255,255,255,0.0)');
-    grad.addColorStop(0.30, 'rgba(244,251,255,0.52)');
-    grad.addColorStop(0.50, 'rgba(232,247,255,0.22)');
-    grad.addColorStop(0.75, 'rgba(215,242,252,0.06)');
-    grad.addColorStop(1.0, 'rgba(215,242,252,0.0)');
-    ctx.fillStyle = grad;
-    ctx.fillRect(0, 0, 128, 128);
-    // Crisp irregular surf flecks
-    const r = createRng(404);
-    for (let i = 0; i < 42; i++) {
-      const ang = r() * Math.PI * 2;
-      const rad = 32 + r() * 17;
-      ctx.fillStyle = `rgba(255,255,255,${0.18 + r() * 0.34})`;
-      ctx.beginPath();
-      ctx.arc(64 + Math.cos(ang) * rad, 64 + Math.sin(ang) * rad, 2.5 + r() * 4.5, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    const tex = new THREE.CanvasTexture(c);
-    tex.needsUpdate = true;
-    return tex;
+    // Seamless directional horizon fog blending perfectly into sky dome
+    const fogFactor = smoothstep(uFogNear, uFogFar, dist);
+    const viewHorizSun = max(dot(normalize(V.negate()), L), float(0.0));
+    const fogWarmMix = mix(mix(uSkyHorizon, uSunGlow, float(0.28)), vec3(0.08, 0.16, 0.34), uDuskCool.mul(0.88));
+    const horizonFogCol = mix(uFogColor, fogWarmMix, pow(max(viewHorizSun, float(0.0001)), float(4.0)).mul(0.45));
+    return mix(crestHighlight, horizonFogCol, fogFactor);
   })();
 
-  const foamMat = trackMat(
-    new THREE.MeshBasicMaterial({
-      color: C.OCEAN_FOAM,
-      map: foamRingCanvas,
-      transparent: true,
-      opacity: 0.42,
-      depthWrite: false,
-      polygonOffset: true,
-      polygonOffsetFactor: -1
+  const material = new THREE.MeshBasicNodeMaterial();
+  material.positionNode = displacedPos;
+  material.colorNode = colorNode;
+  material.fog = false;
+  material.depthWrite = true;
+
+  return {
+    material,
+    uniforms: {
+      uTime,
+      uWaveHeight,
+      uWaveSpeed,
+      uWaterDeep,
+      uWaterShallow,
+      uWaterHighlight,
+      uWaterFoam,
+      uWaterGlint,
+      uSkyHorizon,
+      uSkyZenith,
+      uSunDir,
+      uSunColor,
+      uSunGlow,
+      uFogColor,
+      uFogNear,
+      uFogFar,
+      uFresnelPower,
+      uWaterRoughness,
+      uOceanOffset,
+      uDuskCool
+    }
+  };
+}
+
+/**
+ * Distant ocean horizon skirt at Y = -1.2 so the sea never ends in a visible edge
+ * even at extreme chase camera angles.
+ */
+function buildHorizonSkirtMaterial(THREE, waterUniforms) {
+  const colorNode = Fn(() => {
+    const viewDir = normalize(positionWorld.sub(cameraPosition));
+    const sunDot = max(dot(viewDir, normalize(waterUniforms.uSunDir)), float(0.0));
+    const hazeCol = mix(
+      waterUniforms.uFogColor,
+      mix(waterUniforms.uSkyHorizon, waterUniforms.uSunGlow, float(0.28)),
+      pow(max(sunDot, float(0.0001)), float(4.0)).mul(0.45)
+    );
+    return hazeCol;
+  })();
+
+  const material = new THREE.MeshBasicNodeMaterial();
+  material.colorNode = colorNode;
+  material.fog = false;
+  material.depthWrite = true;
+  return material;
+}
+
+/**
+ * TSL Atmospheric Sky Dome with Rayleigh/Mie scattering, crisp sun disc + halo,
+ * drifting multi-layer procedural clouds, shimmering Arctic aurora curtains,
+ * and twilight starfield.
+ */
+function buildSkyMaterial(THREE) {
+  const uTime = uniform(0);
+  const uSkyZenith = uniform(new THREE.Color(0x155ca8));
+  const uSkyMid = uniform(new THREE.Color(0x4b99d9));
+  const uSkyHorizon = uniform(new THREE.Color(0xf9dfc0));
+  const uCloudColor = uniform(new THREE.Color(0xfff3e2));
+  const uCloudShadow = uniform(new THREE.Color(0xb7c2d2));
+  const uSunDir = uniform(new THREE.Vector3(0.56, 0.34, -0.75).normalize());
+  const uSunColor = uniform(new THREE.Color(0xffe6b5));
+  const uSunGlow = uniform(new THREE.Color(0xffb366));
+  const uSunDiscSize = uniform(0.022);
+  const uAuroraStrength = uniform(0.0);
+  const uStarStrength = uniform(0.0);
+
+  const colorNode = Fn(() => {
+    const dir = normalize(positionLocal);
+    const L = normalize(uSunDir);
+    const elev = clamp(dir.y, float(-0.15), float(1.0));
+    const posElev = max(elev, float(0.0));
+
+    // Smooth 3-stop Rayleigh atmospheric gradient
+    const lowerMix = pow(max(clamp(posElev.mul(2.8), float(0.0), float(1.0)), float(0.0001)), float(0.68));
+    const upperMix = pow(max(clamp(posElev.sub(0.18).mul(1.22), float(0.0), float(1.0)), float(0.0001)), float(0.85));
+    const skyBase = mix(uSkyHorizon, uSkyMid, lowerMix);
+    const skyGrad = mix(skyBase, uSkyZenith, upperMix);
+
+    // Subtle below-horizon warmth for crisp reflection continuity
+    const horizonGlow = exp(abs(elev).negate().mul(11.0)).mul(0.24);
+    let col = skyGrad.add(uSkyHorizon.mul(horizonGlow));
+
+    // Mie sun scattering halo + sharp crisp sun disc
+    const sunDot = max(dot(dir, L), float(0.0));
+    const mieWide = pow(max(sunDot, float(0.0001)), float(6.0)).mul(0.32);
+    const mieTight = pow(max(sunDot, float(0.0001)), float(42.0)).mul(0.68);
+    const discInner = float(1.0).sub(uSunDiscSize.mul(0.6));
+    const discOuter = float(1.0).sub(uSunDiscSize.mul(0.1));
+    const sunDisc = smoothstep(discInner, discOuter, sunDot);
+    col = col
+      .add(uSunGlow.mul(mieWide))
+      .add(uSunColor.mul(mieTight))
+      .add(uSunColor.mul(sunDisc).mul(2.4));
+
+    // Twilight starfield emerging gracefully in Arctic & Dusk Skyline (soft circular pinpoints)
+    const starVis = uStarStrength.mul(smoothstep(float(0.08), float(0.38), posElev));
+    const sGrid = dir.mul(128.0);
+    const cell = floor(sGrid);
+    const fLocal = fract(sGrid).sub(0.5);
+    const h1 = fract(sin(dot(cell, vec3(12.9898, 78.233, 37.719))).mul(43758.5453));
+    const h2 = fract(sin(dot(cell, vec3(39.346, 11.135, 83.155))).mul(21345.1234));
+    const h3 = fract(sin(dot(cell, vec3(73.156, 52.235, 9.151))).mul(19283.4712));
+    const starOffset = vec3(h1, h2, h3).sub(0.5).mul(0.46);
+    const starDist = length(fLocal.sub(starOffset));
+    const pinCore = float(1.0).sub(smoothstep(float(0.025), float(0.145), starDist));
+    const twinkle = sin(uTime.mul(2.4).add(h2.mul(40.0))).mul(0.28).add(0.72);
+    const starKeep = smoothstep(float(0.925), float(0.945), h1);
+    const starTint = mix(vec3(0.78, 0.90, 1.0), vec3(1.0, 0.93, 0.82), h3);
+    col = col.add(starTint.mul(pinCore).mul(starKeep).mul(twinkle).mul(starVis).mul(2.1));
+
+    // Shimmering Arctic Aurora Borealis curtains high across northern sky
+    const auFade = uAuroraStrength
+      .mul(smoothstep(float(0.05), float(0.24), posElev))
+      .mul(float(1.0).sub(smoothstep(float(0.55), float(0.95), posElev)));
+    const az = dir.x.mul(3.4).add(dir.z.mul(1.2));
+    const waveA = sin(az.mul(1.8).add(uTime.mul(0.24))).mul(0.28)
+      .add(sin(az.mul(4.1).sub(uTime.mul(0.35))).mul(0.14));
+    const waveB = sin(az.mul(2.5).sub(uTime.mul(0.19)).add(1.6)).mul(0.22);
+    const bandA = exp(abs(posElev.sub(0.30).sub(waveA.mul(0.18))).mul(-15.0));
+    const bandB = exp(abs(posElev.sub(0.42).sub(waveB.mul(0.16))).mul(-19.0));
+    const curtainRays = sin(az.mul(18.0).add(uTime.mul(0.65))).mul(0.35).add(0.65);
+    const curtainRays2 = sin(az.mul(26.0).sub(uTime.mul(0.52))).mul(0.3).add(0.7);
+    const auEmerald = vec3(0.14, 0.95, 0.72).mul(bandA).mul(curtainRays);
+    const auCyanViolet = vec3(0.26, 0.68, 1.0).mul(bandB).mul(curtainRays2)
+      .add(vec3(0.45, 0.25, 0.95).mul(bandB).mul(0.38));
+    col = col.add(auEmerald.add(auCyanViolet).mul(auFade).mul(0.78));
+
+    // Multi-layer drifting procedural clouds projected gently across upper dome
+    const cloudPlaneY = max(posElev.add(0.18), float(0.10));
+    const cUv1 = dir.xz.div(cloudPlaneY).mul(0.72).add(vec2(uTime.mul(0.014), uTime.mul(-0.008)));
+    const cUv2 = dir.xz.div(cloudPlaneY).mul(1.38).add(vec2(uTime.mul(-0.009), uTime.mul(0.012)));
+
+    const f1 = sin(cUv1.x.mul(2.1).add(sin(cUv1.y.mul(1.7).add(uTime.mul(0.04))))).mul(0.5).add(0.5);
+    const f2 = sin(cUv1.y.mul(2.8).sub(cos(cUv1.x.mul(2.3)))).mul(0.5).add(0.5);
+    const f3 = sin(cUv2.x.mul(3.1).add(cUv2.y.mul(2.4))).mul(0.5).add(0.5);
+    const f4 = cos(cUv2.x.mul(4.5).sub(cUv2.y.mul(3.8))).mul(0.5).add(0.5);
+    const cloudNoise = f1.mul(0.38).add(f2.mul(0.28)).add(f3.mul(0.22)).add(f4.mul(0.12));
+
+    const cloudMask = smoothstep(float(0.50), float(0.78), cloudNoise)
+      .mul(smoothstep(float(0.02), float(0.20), posElev))
+      .mul(float(1.0).sub(smoothstep(float(0.78), float(1.0), posElev)));
+
+    const sunRim = pow(max(sunDot, float(0.0001)), float(3.5)).mul(0.65).add(f3.mul(0.35));
+    const cloudCol = mix(uCloudShadow, uCloudColor, clamp(sunRim.mul(0.95).add(0.18), float(0.0), float(1.0)))
+      .add(uSunGlow.mul(pow(max(sunDot, float(0.0001)), float(10.0)).mul(0.45)));
+
+    // Keep aurora/stars visible through wispy polar/dusk clouds
+    const cloudOpacity = mix(float(0.66), float(0.32), max(uAuroraStrength, uStarStrength));
+    return mix(col, cloudCol, cloudMask.mul(cloudOpacity));
+  })();
+
+  const material = new THREE.MeshBasicNodeMaterial();
+  material.colorNode = colorNode;
+  material.side = THREE.BackSide;
+  material.depthWrite = false;
+  material.fog = false;
+
+  return {
+    material,
+    uniforms: {
+      uTime,
+      uSkyZenith,
+      uSkyMid,
+      uSkyHorizon,
+      uCloudColor,
+      uCloudShadow,
+      uSunDir,
+      uSunColor,
+      uSunGlow,
+      uSunDiscSize,
+      uAuroraStrength,
+      uStarStrength
+    }
+  };
+}
+
+/**
+ * Shared canyon wall material with PBR rock textures, vertex biome colors,
+ * and subtle TSL emissive curve-guide strips (Dusk Skyline) + glacial sheen (Arctic).
+ */
+function buildWallMaterial(THREE, textures, fallbackWhite, fallbackBump) {
+  const map = textures.wallMap || textures.rockMap || fallbackWhite;
+  const bump = textures.wallBump || textures.rockBump || fallbackBump;
+  const rough = textures.wallRoughness || textures.rockRoughness || fallbackWhite;
+
+  const uNeonGuide = uniform(0.0);
+  const uIceGlow = uniform(0.0);
+  const uNeonColor = uniform(new THREE.Color(0x2de2e6));
+  const uNeonAlt = uniform(new THREE.Color(0xff9b54));
+  const uIceColor = uniform(new THREE.Color(0x55e2ff));
+  const uTime = uniform(0);
+
+  const emissiveNode = Fn(() => {
+    const wy = positionWorld.y;
+    const pulse = sin(positionWorld.z.mul(0.06).add(uTime.mul(3.2))).mul(0.18).add(0.82);
+
+    // Crisp horizontal neon highway curve-guide ribbons hugging the seawall at Y=12.5 and Y=3.0
+    const stripUpper = smoothstep(float(10.8), float(11.9), wy)
+      .mul(float(1.0).sub(smoothstep(float(12.6), float(13.8), wy)));
+    const stripLower = smoothstep(float(1.6), float(2.4), wy)
+      .mul(float(1.0).sub(smoothstep(float(3.1), float(4.0), wy)));
+    const neonEmit = uNeonColor.mul(stripUpper).mul(1.85).mul(pulse)
+      .add(uNeonAlt.mul(stripLower).mul(0.95));
+
+    // Translucent cyan glacial scatter band inside lower ice walls in Arctic Trench
+    const iceBand = smoothstep(float(0.0), float(10.0), wy)
+      .mul(float(1.0).sub(smoothstep(float(28.0), float(52.0), wy)));
+    const iceEmit = uIceColor.mul(iceBand).mul(0.42);
+
+    return neonEmit.mul(uNeonGuide).add(iceEmit.mul(uIceGlow));
+  })();
+
+  const material = new THREE.MeshStandardNodeMaterial({
+    vertexColors: true,
+    map,
+    bumpMap: bump,
+    bumpScale: 1.35,
+    roughnessMap: rough,
+    roughness: 0.90,
+    metalness: 0.06,
+    side: THREE.FrontSide
+  });
+  material.emissiveNode = emissiveNode;
+
+  return {
+    material,
+    uniforms: { uNeonGuide, uIceGlow, uNeonColor, uNeonAlt, uIceColor, uTime }
+  };
+}
+
+/**
+ * Animated scrolling shoreline surf foam tracing the exact curving canyon edge.
+ */
+function buildShoreFoamMaterial(THREE, textures, fallbackFoam) {
+  const foamTex = textures.foamMap || fallbackFoam;
+  const uTime = uniform(0);
+  const uFoamColor = uniform(new THREE.Color(0xf6fbfd));
+  const uFoamBoost = uniform(1.0);
+
+  const colorNode = Fn(() => {
+    const u = uv();
+    const uvScroll1 = vec2(u.x.mul(1.6).add(sin(uTime.mul(1.8).add(u.y.mul(4.0))).mul(0.08)), u.y.mul(0.75).sub(uTime.mul(0.18)));
+    const uvScroll2 = vec2(u.x.mul(2.1).sub(0.3), u.y.mul(1.2).add(uTime.mul(0.11)));
+    const f1 = texture(foamTex, uvScroll1).r;
+    const f2 = texture(foamTex, uvScroll2).r;
+    const edgeFade = smoothstep(float(0.0), float(0.18), u.x)
+      .mul(float(1.0).sub(smoothstep(float(0.55), float(1.0), u.x)));
+    const crispLine = float(1.0).sub(smoothstep(float(0.04), float(0.32), abs(u.x.sub(0.22))));
+    const intensity = clamp(f1.mul(0.65).add(f2.mul(0.45)).add(crispLine.mul(0.55)), float(0.0), float(1.3));
+    return uFoamColor.mul(intensity).mul(uFoamBoost).mul(float(0.75).add(edgeFade.mul(0.35)));
+  })();
+
+  const opacityNode = Fn(() => {
+    const u = uv();
+    const uvScroll1 = vec2(u.x.mul(1.6).add(sin(uTime.mul(1.8).add(u.y.mul(4.0))).mul(0.08)), u.y.mul(0.75).sub(uTime.mul(0.18)));
+    const f1 = texture(foamTex, uvScroll1).r;
+    const edgeIn = smoothstep(float(0.0), float(0.12), u.x);
+    const edgeOut = float(1.0).sub(smoothstep(float(0.48), float(1.0), u.x));
+    const crest = smoothstep(float(0.18), float(0.72), f1.add(0.26));
+    return clamp(edgeIn.mul(edgeOut).mul(crest).mul(0.92), float(0.0), float(1.0));
+  })();
+
+  const material = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+  material.colorNode = colorNode;
+  material.opacityNode = opacityNode;
+  return { material, uniforms: { uTime, uFoamColor, uFoamBoost } };
+}
+
+/**
+ * Animated cascading waterfall ribbon material (soft feathered side/top/bottom edges,
+ * rich cyan/aqua-to-white gradient, downward-scrolling multi-layer foam streaks).
+ */
+function buildWaterfallMaterial(THREE, textures, fallbackWhite) {
+  const wfTex = textures.waterfallMap || fallbackWhite;
+  const uTime = uniform(0);
+
+  const colorNode = Fn(() => {
+    const u = uv();
+    const uv1 = vec2(u.x.mul(1.2), u.y.mul(1.6).add(uTime.mul(1.05)));
+    const uv2 = vec2(u.x.mul(2.1).add(0.37), u.y.mul(2.9).add(uTime.mul(1.75)));
+    const s1 = texture(wfTex, uv1).r;
+    const s2 = texture(wfTex, uv2).r;
+    const streak = clamp(s1.mul(0.58).add(s2.mul(0.52)), float(0.0), float(1.0));
+    const splashBoost = float(1.0).sub(smoothstep(float(0.0), float(0.28), u.y)).mul(0.45);
+    const lipFoam = smoothstep(float(0.80), float(0.96), u.y).mul(0.32);
+    const aquaDeep = vec3(0.14, 0.58, 0.72);
+    const aquaMid = vec3(0.42, 0.86, 0.92);
+    const foamWhite = vec3(0.90, 0.99, 1.0);
+    const baseGrad = mix(aquaDeep, aquaMid, streak);
+    return mix(baseGrad, foamWhite, clamp(streak.mul(0.62).add(splashBoost).add(lipFoam), float(0.0), float(0.92)));
+  })();
+
+  const opacityNode = Fn(() => {
+    const u = uv();
+    const uv1 = vec2(u.x.mul(1.2), u.y.mul(1.6).add(uTime.mul(1.05)));
+    const uv2 = vec2(u.x.mul(2.1).add(0.37), u.y.mul(2.9).add(uTime.mul(1.75)));
+    const streak = texture(wfTex, uv1).r.mul(0.65).add(texture(wfTex, uv2).r.mul(0.45));
+    const sideMask = smoothstep(float(0.0), float(0.30), u.x)
+      .mul(float(1.0).sub(smoothstep(float(0.70), float(1.0), u.x)));
+    const bottomFade = smoothstep(float(0.0), float(0.16), u.y);
+    const topFade = float(1.0).sub(smoothstep(float(0.84), float(1.0), u.y));
+    const alpha = sideMask.mul(bottomFade).mul(topFade).mul(streak.mul(0.68).add(0.22));
+    return clamp(alpha.mul(0.78), float(0.0), float(0.68));
+  })();
+
+  const material = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+  material.colorNode = colorNode;
+  material.opacityNode = opacityNode;
+  return { material, uniforms: { uTime } };
+}
+
+/**
+ * Circular soft-alpha waterfall base spray mist material (zero square edges).
+ */
+function buildMistMaterial(THREE, textures, fallbackWhite) {
+  const softTex = textures.softParticle || fallbackWhite;
+  const colorNode = Fn(() => {
+    const u = uv();
+    const d = length(u.sub(vec2(0.5, 0.5)));
+    const core = float(1.0).sub(smoothstep(float(0.05), float(0.48), d));
+    return mix(vec3(0.70, 0.94, 0.98), vec3(0.96, 1.0, 1.0), core);
+  })();
+  const opacityNode = Fn(() => {
+    const u = uv();
+    const d = length(u.sub(vec2(0.5, 0.5)));
+    const radial = float(1.0).sub(smoothstep(float(0.04), float(0.48), d));
+    const texA = texture(softTex, u).a;
+    return clamp(radial.mul(radial).mul(texA.mul(0.65).add(0.35)).mul(0.52), float(0.0), float(0.52));
+  })();
+  const material = new THREE.MeshBasicNodeMaterial({
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+  material.colorNode = colorNode;
+  material.opacityNode = opacityNode;
+  return material;
+}
+
+/**
+ * Builds a flared, gently forward-arcing waterfall curtain geometry with normals.
+ */
+function buildWaterfallGeometry(THREE) {
+  const geo = new THREE.PlaneGeometry(1, 1, 8, 10);
+  const pos = geo.attributes.position;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i); // [-0.5, 0.5]
+    const y = pos.getY(i); // [-0.5, 0.5] (bottom=-0.5, top=+0.5)
+    const v = y + 0.5; // 0 bottom .. 1 top
+    const flare = lerp(1.22, 0.70, v);
+    const arcZ = Math.sin(v * Math.PI) * 0.22 + (1 - v) * 0.16;
+    pos.setX(i, x * flare);
+    pos.setZ(i, arcZ);
+  }
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Builds a sculpted curved natural sandstone rock arch spanning x in [-0.5, +0.5].
+ * Thick rugged haunches taper gracefully toward a high sweeping crown so jets roar underneath!
+ */
+function buildCurvedArchGeometry(THREE) {
+  const segs = 16;
+  const ringPts = 8;
+  const verts = [];
+  const uvs = [];
+  const indices = [];
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs; // 0..1 across span
+    const u = t * 2 - 1; // -1..+1
+    const cx = u * 0.5;
+    // Graceful parabolic curve rising high at crown (0 -> +0.26) and plunging at haunches (-0.42)
+    const cy = 0.24 - u * u * 0.62;
+    // Thicker rocky haunches tapering toward crown
+    const rx = 0.08 + u * u * 0.085;
+    const ry = 0.14 + u * u * 0.20;
+    const rz = 0.42 + u * u * 0.30;
+    const slope = -2 * u * 0.62 * 2; // dcy/dcx approximation
+    const ang = Math.atan2(slope, 1);
+    const ca = Math.cos(ang);
+    const sa = Math.sin(ang);
+    for (let j = 0; j <= ringPts; j++) {
+      const a = (j / ringPts) * Math.PI * 2;
+      const craggy = 1.0 + Math.sin(t * 17.0 + a * 3.0) * 0.12 + Math.cos(t * 9.0 - a * 2.0) * 0.08;
+      const ly = Math.sin(a) * ry * craggy;
+      const lz = Math.cos(a) * rz * craggy;
+      const px = cx - ly * sa;
+      const py = cy + ly * ca;
+      verts.push(px, py, lz);
+      uvs.push(t * 3.2, j / ringPts);
+    }
+  }
+  const stride = ringPts + 1;
+  for (let i = 0; i < segs; i++) {
+    for (let j = 0; j < ringPts; j++) {
+      const a0 = i * stride + j;
+      const a1 = a0 + 1;
+      const b0 = (i + 1) * stride + j;
+      const b1 = b0 + 1;
+      indices.push(a0, b0, b1, a0, b1, a1);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Builds a sleek curved steel suspension/arched gantry bridge chord spanning x in [-0.5, +0.5].
+ */
+function buildArchedBridgeChordGeometry(THREE, thickness = 0.055, depth = 0.55, archRise = 0.34, yBase = 0.0) {
+  const segs = 16;
+  const ringPts = 6;
+  const verts = [];
+  const uvs = [];
+  const indices = [];
+  for (let i = 0; i <= segs; i++) {
+    const t = i / segs;
+    const u = t * 2 - 1;
+    const cx = u * 0.5;
+    const cy = yBase + archRise * (1 - u * u);
+    for (let j = 0; j <= ringPts; j++) {
+      const a = (j / ringPts) * Math.PI * 2;
+      const ly = Math.sin(a) * thickness;
+      const lz = Math.cos(a) * depth * 0.5;
+      verts.push(cx, cy + ly, lz);
+      uvs.push(t * 2.0, j / ringPts);
+    }
+  }
+  const stride = ringPts + 1;
+  for (let i = 0; i < segs; i++) {
+    for (let j = 0; j < ringPts; j++) {
+      const a0 = i * stride + j;
+      const a1 = a0 + 1;
+      const b0 = (i + 1) * stride + j;
+      const b1 = b0 + 1;
+      indices.push(a0, b0, b1, a0, b1, a1);
+    }
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+  geo.computeVertexNormals();
+  return geo;
+}
+
+/**
+ * Computes canyon wall cross-section profile points deterministically at a given longitudinal
+ * sample index `edgeStepIdx` so neighboring segments stitch together with 0.000m seam error!
+ */
+const PROFILE_COUNT = 10; // 10 points per wall side
+const SUB_Z = 2; // 2 longitudinal slices per 22m segment -> 11m curve precision!
+
+function computeWallProfile(edgeStepIdx, side, halfWidth, wallHeightBase, outOffsets, outHeights) {
+  const n0 = hash3i(edgeStepIdx, side + 2, 11) - 0.5;
+  const n1 = hash3i(edgeStepIdx, side + 2, 23) - 0.5;
+  const n2 = hash3i(edgeStepIdx, side + 2, 37) - 0.5;
+  const n3 = hash3i(edgeStepIdx, side + 2, 53) - 0.5;
+  const n4 = hash3i(edgeStepIdx, side + 2, 71) - 0.5;
+
+  // Low-frequency geological ridge modulation along the track
+  const macro =
+    Math.sin(edgeStepIdx * 0.14 + side * 1.4) * 0.35 +
+    Math.sin(edgeStepIdx * 0.055 - side * 0.8) * 0.45 +
+    Math.cos(edgeStepIdx * 0.29 + side * 2.1) * 0.20;
+
+  const hInner = wallHeightBase * clampNum(0.88 + macro * 0.34 + n2 * 0.18, 0.58, 1.45);
+  const hOuter = hInner * clampNum(1.75 + Math.sin(edgeStepIdx * 0.09 + side * 2.7) * 0.38 + n4 * 0.25, 1.32, 2.45);
+
+  // Strictly keep inner cliff edge >= halfWidth at flight altitude (Y=13) so visuals match collision 1:1!
+  outOffsets[0] = halfWidth - 1.4; outHeights[0] = -1.6;
+  outOffsets[1] = halfWidth - 0.2; outHeights[1] = 1.9 + n0 * 0.5;
+  outOffsets[2] = halfWidth + 0.0; outHeights[2] = 9.5 + n0 * 1.4;
+  outOffsets[3] = halfWidth + 1.8 + Math.max(0, n1 * 2.2); outHeights[3] = 20.5 + n1 * 2.2;
+  outOffsets[4] = halfWidth + 1.1 + Math.max(0, n2 * 2.4); outHeights[4] = 33.5 + n2 * 3.0;
+  outOffsets[5] = halfWidth + 6.8 + n1 * 3.2; outHeights[5] = hInner * 0.74;
+  outOffsets[6] = halfWidth + 18.0 + n3 * 5.0; outHeights[6] = hInner;
+  outOffsets[7] = halfWidth + 44.0 + n3 * 8.0; outHeights[7] = hInner * 0.72 + Math.max(0, n0 * 10);
+  outOffsets[8] = halfWidth + 104.0 + n4 * 16.0; outHeights[8] = hOuter;
+  outOffsets[9] = halfWidth + 215.0; outHeights[9] = -4.5;
+}
+
+export function createEnvironment(THREE, scene, textures, track, config) {
+  const WORLD = config.WORLD;
+  const SEG_LEN = WORLD.SEGMENT_LENGTH || 22;
+  const VISIBLE_AHEAD = WORLD.VISIBLE_AHEAD || 920;
+  const VISIBLE_BEHIND = WORLD.VISIBLE_BEHIND || 110;
+  const WALL_H = WORLD.WALL_HEIGHT_BASE || 68;
+  const WATER_Y = WORLD.WATER_Y || 0;
+
+  const isMobile =
+    typeof navigator !== 'undefined' &&
+    /Mobi|Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
+
+  // Safe texture fallbacks so WebGPU bind groups never encounter null textures
+  const fallbackWhite = createFallbackTexture(THREE, 240, 240, 240, true);
+  const fallbackNormal = createFallbackTexture(THREE, 128, 128, 255, false);
+  const fallbackBump = createFallbackTexture(THREE, 128, 128, 128, false);
+  const fallbackFoam = createFallbackTexture(THREE, 220, 235, 240, true);
+
+  const rootGroup = new THREE.Group();
+  rootGroup.name = 'EnvironmentRoot';
+  scene.add(rootGroup);
+
+  const disposables = [];
+  const trackDispose = (obj) => {
+    disposables.push(obj);
+    return obj;
+  };
+  trackDispose(fallbackWhite);
+  trackDispose(fallbackNormal);
+  trackDispose(fallbackBump);
+  trackDispose(fallbackFoam);
+
+  // Reusable scratch objects (zero GC churn per frame!)
+  const _biomeState = { index: 0, nextIndex: 1, blend: 0, biomeProgress: 0, portalProximity: 0, activeIndex: 0 };
+  const _biomeBlended = { sunDir: [0.56, 0.34, -0.75] };
+  const _sunDirVec = new THREE.Vector3(0.56, 0.34, -0.75).normalize();
+  const _trackSample = {};
+  const _collSample = {};
+  const _proxSample = {};
+  const _colorA = new THREE.Color();
+  const _colorB = new THREE.Color();
+  const _colorC = new THREE.Color();
+  const _colorMix = new THREE.Color();
+  const _dummy = new THREE.Object3D();
+  const _mat4 = new THREE.Matrix4();
+  const _hideMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
+  const _quat = new THREE.Quaternion();
+  const _euler = new THREE.Euler(0, 0, 0, 'YXZ');
+  const _pos = new THREE.Vector3();
+  const _scale = new THREE.Vector3();
+  const _upVec = new THREE.Vector3(0, 1, 0);
+  const _profOff = new Float32Array(PROFILE_COUNT);
+  const _profH = new Float32Array(PROFILE_COUNT);
+  const _segSample = {};
+  const _segBiome = { sunDir: [0, 0, -1] };
+
+  // ---------------------------------------------------------------------------
+  // 1. Lighting & Fog Engine
+  // ---------------------------------------------------------------------------
+  const initialBiome = BIOMES[0];
+  scene.fog = new THREE.Fog(initialBiome.fogColor, initialBiome.fogNear, initialBiome.fogFar);
+  scene.background = new THREE.Color(initialBiome.skyHorizon);
+
+  const hemiLight = new THREE.HemisphereLight(
+    initialBiome.hemiSky,
+    initialBiome.hemiGround,
+    initialBiome.hemiIntensity
+  );
+  rootGroup.add(hemiLight);
+
+  const sunLight = new THREE.DirectionalLight(initialBiome.sunColor, initialBiome.sunIntensity);
+  sunLight.position.set(80, 70, -110);
+  sunLight.castShadow = true;
+  const shadowSize = isMobile ? 1024 : 1536;
+  sunLight.shadow.mapSize.set(shadowSize, shadowSize);
+  sunLight.shadow.camera.near = 10;
+  sunLight.shadow.camera.far = 380;
+  sunLight.shadow.camera.left = -88;
+  sunLight.shadow.camera.right = 88;
+  sunLight.shadow.camera.top = 105;
+  sunLight.shadow.camera.bottom = -95;
+  sunLight.shadow.bias = -0.0005;
+  sunLight.shadow.normalBias = 0.04;
+  rootGroup.add(sunLight);
+  rootGroup.add(sunLight.target);
+
+  const rimLight = new THREE.DirectionalLight(initialBiome.rimColor, initialBiome.rimIntensity);
+  rimLight.position.set(-70, 38, 60);
+  rimLight.castShadow = false;
+  rootGroup.add(rimLight);
+
+  // ---------------------------------------------------------------------------
+  // 2. TSL Sky Dome (with clouds, sun disc/halo, aurora, starfield)
+  // ---------------------------------------------------------------------------
+  const skyBundle = buildSkyMaterial(THREE);
+  const skyGeo = trackDispose(new THREE.SphereGeometry(1260, 44, 28));
+  trackDispose(skyBundle.material);
+  const skyMesh = new THREE.Mesh(skyGeo, skyBundle.material);
+  skyMesh.frustumCulled = false;
+  skyMesh.renderOrder = -10;
+  rootGroup.add(skyMesh);
+
+  // ---------------------------------------------------------------------------
+  // 3. TSL Animated Ocean Engine + Seamless Horizon Skirt
+  // ---------------------------------------------------------------------------
+  const waterBundle = buildWaterMaterial(THREE, textures, fallbackNormal, fallbackFoam);
+  trackDispose(waterBundle.material);
+
+  const OCEAN_SIZE = 1280;
+  const OCEAN_SEGS = isMobile ? 84 : 108;
+  const OCEAN_SNAP = OCEAN_SIZE / OCEAN_SEGS;
+  const oceanGeo = trackDispose(new THREE.PlaneGeometry(OCEAN_SIZE, OCEAN_SIZE, OCEAN_SEGS, OCEAN_SEGS));
+  oceanGeo.rotateX(-Math.PI / 2);
+
+  const oceanMesh = new THREE.Mesh(oceanGeo, waterBundle.material);
+  oceanMesh.position.y = WATER_Y;
+  oceanMesh.frustumCulled = false;
+  rootGroup.add(oceanMesh);
+
+  // Huge calm horizon ring beneath outer edge so ocean merges seamlessly into sky forever
+  const skirtMat = trackDispose(buildHorizonSkirtMaterial(THREE, waterBundle.uniforms));
+  const skirtGeo = trackDispose(new THREE.PlaneGeometry(3600, 3600, 1, 1));
+  skirtGeo.rotateX(-Math.PI / 2);
+  const skirtMesh = new THREE.Mesh(skirtGeo, skirtMat);
+  skirtMesh.position.y = WATER_Y - 1.35;
+  skirtMesh.frustumCulled = false;
+  rootGroup.add(skirtMesh);
+
+  // ---------------------------------------------------------------------------
+  // 4. Shared Canyon Wall, Shoreline Foam, Waterfall & City Materials
+  // ---------------------------------------------------------------------------
+  const wallBundle = buildWallMaterial(THREE, textures, fallbackWhite, fallbackBump);
+  trackDispose(wallBundle.material);
+
+  const shoreFoamBundle = buildShoreFoamMaterial(THREE, textures, fallbackFoam);
+  trackDispose(shoreFoamBundle.material);
+
+  const waterfallBundle = buildWaterfallMaterial(THREE, textures, fallbackWhite);
+  trackDispose(waterfallBundle.material);
+
+  // Skyscraper lit-window glass material (TSL MeshStandardNodeMaterial)
+  const cityMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      map: textures.cityWindowMap || fallbackWhite,
+      emissiveMap: textures.cityWindowEmissive || fallbackWhite,
+      emissive: new THREE.Color(0xffffff),
+      emissiveIntensity: 1.75,
+      color: new THREE.Color(0xffffff),
+      roughness: 0.22,
+      metalness: 0.65
     })
   );
-  const foamGeo = trackGeo(new THREE.PlaneGeometry(2.55, 2.55));
-  foamGeo.rotateX(-Math.PI / 2);
 
-  // Stylized coastal pine / cypress trees
-  const pineTrunkGeo = trackGeo(new THREE.CylinderGeometry(0.18, 0.3, 1.8, 5));
-  pineTrunkGeo.translate(0, 0.9, 0);
-  const pineTier1Geo = trackGeo(new THREE.ConeGeometry(1.75, 3.2, 6));
-  pineTier1Geo.translate(0, 2.5, 0);
-  const pineTier2Geo = trackGeo(new THREE.ConeGeometry(1.35, 2.8, 6));
-  pineTier2Geo.translate(0, 4.1, 0);
-  const pineTier3Geo = trackGeo(new THREE.ConeGeometry(0.92, 2.4, 5));
-  pineTier3Geo.translate(0, 5.5, 0);
+  // Shared biome prop materials
+  const stuccoMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xffffff,
+      roughness: 0.78,
+      metalness: 0.04
+    })
+  );
+  const roofMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xffffff,
+      roughness: 0.72,
+      metalness: 0.08
+    })
+  );
+  const foliageMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xffffff,
+      roughness: 0.86,
+      metalness: 0.02
+    })
+  );
+  const spireMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xffffff,
+      map: textures.wallMap || fallbackWhite,
+      roughness: 0.62,
+      metalness: 0.14
+    })
+  );
+  const iceFloeMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xdcf7ff,
+      emissive: 0x3ec8e8,
+      emissiveIntensity: 0.28,
+      roughness: 0.22,
+      metalness: 0.15
+    })
+  );
+  const beaconMat = trackDispose(
+    new THREE.MeshBasicNodeMaterial({
+      color: 0xff3b30
+    })
+  );
+  const portalMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xffffff,
+      map: textures.bridgeMap || fallbackWhite,
+      bumpMap: textures.bridgeBump || fallbackBump,
+      bumpScale: 0.45,
+      roughness: 0.46,
+      metalness: 0.42
+    })
+  );
+  const portalGlowMat = trackDispose(
+    new THREE.MeshBasicNodeMaterial({
+      color: 0xffffff
+    })
+  );
+  const mistMat = trackDispose(buildMistMaterial(THREE, textures, fallbackWhite));
+  const archMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0xffffff,
+      map: textures.wallMap || fallbackWhite,
+      roughness: 0.84,
+      metalness: 0.12
+    })
+  );
 
-  const trunkMat = trackMat(new THREE.MeshStandardMaterial({ color: 0x5c4636, roughness: 0.95, flatShading: true }));
-  const pineMatA = trackMat(new THREE.MeshStandardMaterial({ color: C.FOLIAGE_MID, roughness: 0.88, flatShading: true }));
-  const pineMatB = trackMat(new THREE.MeshStandardMaterial({ color: C.FOLIAGE_DARK, roughness: 0.9, flatShading: true }));
-  const pineMatC = trackMat(new THREE.MeshStandardMaterial({ color: C.FOLIAGE_BRIGHT, roughness: 0.85, flatShading: true }));
+  // ---------------------------------------------------------------------------
+  // 5. Pooled Continuous Curving Canyon Segments (ZERO per-frame GC!)
+  // ---------------------------------------------------------------------------
+  const SLOT_COUNT = Math.ceil((VISIBLE_AHEAD + VISIBLE_BEHIND) / SEG_LEN) + 2; // ~49 segments
+  const VERTS_PER_SIDE = (SUB_Z + 1) * PROFILE_COUNT;
+  const VERTS_PER_SEG = VERTS_PER_SIDE * 2;
+  const TRIS_PER_SIDE = SUB_Z * (PROFILE_COUNT - 1) * 2;
+  const INDICES_PER_SEG = TRIS_PER_SIDE * 2 * 3;
 
-  function createCoastalPine(scale = 1, variant = 0) {
+  // Build static shared index buffer for every pooled wall segment (verified inward winding!)
+  const wallIndices = new Uint16Array(INDICES_PER_SEG);
+  let idxPtr = 0;
+  for (let sIdx = 0; sIdx < 2; sIdx++) {
+    const baseOff = sIdx * VERTS_PER_SIDE;
+    const isRight = sIdx === 1;
+    for (let j = 0; j < SUB_Z; j++) {
+      for (let p = 0; p < PROFILE_COUNT - 1; p++) {
+        const a00 = baseOff + j * PROFILE_COUNT + p;
+        const a10 = baseOff + (j + 1) * PROFILE_COUNT + p;
+        const a11 = baseOff + (j + 1) * PROFILE_COUNT + (p + 1);
+        const a01 = baseOff + j * PROFILE_COUNT + (p + 1);
+        if (!isRight) {
+          // Left wall (-R): normal faces +R (inward toward jet!)
+          wallIndices[idxPtr++] = a00;
+          wallIndices[idxPtr++] = a10;
+          wallIndices[idxPtr++] = a11;
+          wallIndices[idxPtr++] = a00;
+          wallIndices[idxPtr++] = a11;
+          wallIndices[idxPtr++] = a01;
+        } else {
+          // Right wall (+R): normal faces -R (inward toward jet!)
+          wallIndices[idxPtr++] = a00;
+          wallIndices[idxPtr++] = a11;
+          wallIndices[idxPtr++] = a10;
+          wallIndices[idxPtr++] = a00;
+          wallIndices[idxPtr++] = a01;
+          wallIndices[idxPtr++] = a11;
+        }
+      }
+    }
+  }
+  const sharedWallIndexAttr = new THREE.BufferAttribute(wallIndices, 1);
+
+  // Build static shared index buffer for shoreline foam skirt (2 sides x 2 verts x (SUB_Z + 1))
+  const FOAM_VERTS_PER_SEG = 2 * (SUB_Z + 1) * 2;
+  const foamIndices = new Uint16Array(2 * SUB_Z * 6);
+  let fPtr = 0;
+  for (let sIdx = 0; sIdx < 2; sIdx++) {
+    const base = sIdx * (SUB_Z + 1) * 2;
+    for (let j = 0; j < SUB_Z; j++) {
+      const i00 = base + j * 2;
+      const i01 = i00 + 1;
+      const i10 = base + (j + 1) * 2;
+      const i11 = i10 + 1;
+      foamIndices[fPtr++] = i00;
+      foamIndices[fPtr++] = i10;
+      foamIndices[fPtr++] = i11;
+      foamIndices[fPtr++] = i00;
+      foamIndices[fPtr++] = i11;
+      foamIndices[fPtr++] = i01;
+    }
+  }
+  const sharedFoamIndexAttr = new THREE.BufferAttribute(foamIndices, 1);
+
+  // Pre-build reusable segment slots
+  const segments = [];
+  for (let i = 0; i < SLOT_COUNT; i++) {
+    const posArr = new Float32Array(VERTS_PER_SEG * 3);
+    const normArr = new Float32Array(VERTS_PER_SEG * 3);
+    const colArr = new Float32Array(VERTS_PER_SEG * 3);
+    const uvArr = new Float32Array(VERTS_PER_SEG * 2);
+
+    const geo = trackDispose(new THREE.BufferGeometry());
+    const posAttr = new THREE.BufferAttribute(posArr, 3);
+    posAttr.setUsage(THREE.DynamicDrawUsage);
+    const normAttr = new THREE.BufferAttribute(normArr, 3);
+    normAttr.setUsage(THREE.DynamicDrawUsage);
+    const colAttr = new THREE.BufferAttribute(colArr, 3);
+    colAttr.setUsage(THREE.DynamicDrawUsage);
+    const uvAttr = new THREE.BufferAttribute(uvArr, 2);
+    uvAttr.setUsage(THREE.DynamicDrawUsage);
+
+    geo.setAttribute('position', posAttr);
+    geo.setAttribute('normal', normAttr);
+    geo.setAttribute('color', colAttr);
+    geo.setAttribute('uv', uvAttr);
+    geo.setIndex(sharedWallIndexAttr);
+    geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 400);
+
+    const wallMesh = new THREE.Mesh(geo, wallBundle.material);
+    wallMesh.receiveShadow = true;
+    wallMesh.castShadow = false;
+    wallMesh.frustumCulled = false;
+    rootGroup.add(wallMesh);
+
+    // Shoreline foam ribbon tracing exact curving turn edge!
+    const fPosArr = new Float32Array(FOAM_VERTS_PER_SEG * 3);
+    const fNormArr = new Float32Array(FOAM_VERTS_PER_SEG * 3);
+    for (let n = 0; n < FOAM_VERTS_PER_SEG; n++) {
+      fNormArr[n * 3 + 1] = 1.0;
+    }
+    const fUvArr = new Float32Array(FOAM_VERTS_PER_SEG * 2);
+    const fGeo = trackDispose(new THREE.BufferGeometry());
+    const fPosAttr = new THREE.BufferAttribute(fPosArr, 3);
+    fPosAttr.setUsage(THREE.DynamicDrawUsage);
+    const fUvAttr = new THREE.BufferAttribute(fUvArr, 2);
+    fUvAttr.setUsage(THREE.DynamicDrawUsage);
+    fGeo.setAttribute('position', fPosAttr);
+    fGeo.setAttribute('normal', new THREE.BufferAttribute(fNormArr, 3));
+    fGeo.setAttribute('uv', fUvAttr);
+    fGeo.setIndex(sharedFoamIndexAttr);
+    fGeo.boundingSphere = new THREE.Sphere(new THREE.Vector3(), 400);
+
+    const foamMesh = new THREE.Mesh(fGeo, shoreFoamBundle.material);
+    foamMesh.frustumCulled = false;
+    rootGroup.add(foamMesh);
+
+    segments.push({
+      slot: i,
+      segIdx: -999999,
+      geo,
+      posArr,
+      normArr,
+      colArr,
+      uvArr,
+      posAttr,
+      normAttr,
+      colAttr,
+      uvAttr,
+      wallMesh,
+      fGeo,
+      fPosArr,
+      fUvArr,
+      fPosAttr,
+      fUvAttr,
+      foamMesh
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6. Rich InstancedMesh Biome Props (Indexed directly by segment slot!)
+  // ---------------------------------------------------------------------------
+  function makeInstanced(geo, mat, count, castShadow = false) {
+    trackDispose(geo);
+    const mesh = new THREE.InstancedMesh(geo, mat, count);
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+    mesh.castShadow = castShadow;
+    mesh.receiveShadow = true;
+    mesh.frustumCulled = false;
+    for (let i = 0; i < count; i++) {
+      mesh.setMatrixAt(i, _hideMatrix);
+      mesh.setColorAt(i, _colorA.setHex(0xffffff));
+    }
+    mesh.instanceMatrix.needsUpdate = true;
+    if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+    rootGroup.add(mesh);
+    return mesh;
+  }
+
+  // Villas (2 per segment)
+  const VILLAS_PER_SEG = 2;
+  const villaWallMesh = makeInstanced(new THREE.BoxGeometry(1, 1, 1), stuccoMat, SLOT_COUNT * VILLAS_PER_SEG);
+  const villaRoofMesh = makeInstanced(new THREE.ConeGeometry(0.76, 0.56, 4), roofMat, SLOT_COUNT * VILLAS_PER_SEG);
+
+  // Coastal trees / cypresses / emerald canopy (4 per segment)
+  const TREES_PER_SEG = 4;
+  const treeCrownMesh = makeInstanced(new THREE.ConeGeometry(1, 1, 6), foliageMat, SLOT_COUNT * TREES_PER_SEG);
+
+  // Rock / Volcanic / Ice spires (3 per segment)
+  const SPIRES_PER_SEG = 3;
+  const spireGeo = new THREE.ConeGeometry(1, 1, 6);
+  const spireMesh = makeInstanced(spireGeo, spireMat, SLOT_COUNT * SPIRES_PER_SEG);
+
+  // Sandstone Mesas (1 per segment — Crimson Canyon)
+  const mesaMesh = makeInstanced(new THREE.CylinderGeometry(0.72, 1.0, 1.0, 7), spireMat, SLOT_COUNT);
+
+  // Floating Ice Floes hugging cliff edge (2 per segment — Arctic Glacier)
+  const FLOES_PER_SEG = 2;
+  const iceFloeMesh = makeInstanced(new THREE.CylinderGeometry(0.95, 1.15, 0.45, 6), iceFloeMat, SLOT_COUNT * FLOES_PER_SEG);
+
+  // Skyscrapers with glowing lit windows (2 per segment — Neon Strait)
+  const CITIES_PER_SEG = 2;
+  const cityMesh = makeInstanced(new THREE.BoxGeometry(1, 1, 1), cityMat, SLOT_COUNT * CITIES_PER_SEG);
+  const roofBeaconMesh = makeInstanced(new THREE.SphereGeometry(0.9, 6, 6), beaconMat, SLOT_COUNT * CITIES_PER_SEG);
+
+  // Animated cascading waterfalls (1 flared arcing curtain + 3 soft mist puffs per segment — Emerald Fjord)
+  const MISTS_PER_SEG = 3;
+  const waterfallGeo = buildWaterfallGeometry(THREE);
+  const waterfallMesh = makeInstanced(waterfallGeo, waterfallBundle.material, SLOT_COUNT);
+  const wfMistMesh = makeInstanced(new THREE.PlaneGeometry(1, 1), mistMat, SLOT_COUNT * MISTS_PER_SEG);
+
+  // Curved natural sandstone arches (Crimson Canyon — Y >= 36m clearance!)
+  const archSpanMesh = makeInstanced(buildCurvedArchGeometry(THREE), archMat, SLOT_COUNT);
+  const archLegMesh = makeInstanced(new THREE.BoxGeometry(1, 1, 1), archMat, SLOT_COUNT * 2);
+
+  // Sleek arched suspension gantry bridge chord & glowing neon strip (Neon Strait — Y >= 36m clearance!)
+  const gantrySteelMat = trackDispose(
+    new THREE.MeshStandardNodeMaterial({
+      color: 0x3b4f69,
+      roughness: 0.36,
+      metalness: 0.78
+    })
+  );
+  const gantryGlowMat = trackDispose(
+    new THREE.MeshBasicNodeMaterial({
+      color: 0x38e8f0
+    })
+  );
+  const neonGantryChord = makeInstanced(
+    buildArchedBridgeChordGeometry(THREE, 0.055, 0.78, 0.42, 0.0),
+    gantrySteelMat,
+    SLOT_COUNT
+  );
+  const neonGantryGlow = makeInstanced(
+    buildArchedBridgeChordGeometry(THREE, 0.018, 0.86, 0.42, -0.05),
+    gantryGlowMat,
+    SLOT_COUNT
+  );
+  const neonGantryCable = makeInstanced(
+    new THREE.CylinderGeometry(0.18, 0.18, 1.0, 5),
+    gantrySteelMat,
+    SLOT_COUNT * 4
+  );
+
+  // Grand Biome Transition Portal Pool (up to 3 visible at once across 920m)
+  const PORTAL_COUNT = 3;
+  const portalGroupList = [];
+  const portalPillarGeo = trackDispose(new THREE.BoxGeometry(6.8, 102, 8.0));
+  const portalArchGeo = trackDispose(buildArchedBridgeChordGeometry(THREE, 0.055, 0.65, 0.24, 0.0));
+  const portalCrestGeo = trackDispose(buildArchedBridgeChordGeometry(THREE, 0.022, 0.82, 0.24, -0.05));
+  const portalSideStripGeo = trackDispose(new THREE.BoxGeometry(1.1, 88, 1.4));
+  const portalCapGeo = trackDispose(new THREE.ConeGeometry(5.6, 16, 4));
+  for (let i = 0; i < PORTAL_COUNT; i++) {
     const g = new THREE.Group();
-    const fMat = variant === 0 ? pineMatA : variant === 1 ? pineMatB : pineMatC;
-    const trunk = new THREE.Mesh(pineTrunkGeo, trunkMat);
-    const t1 = new THREE.Mesh(pineTier1Geo, fMat);
-    const t2 = new THREE.Mesh(pineTier2Geo, fMat);
-    const t3 = new THREE.Mesh(pineTier3Geo, fMat);
-    t1.rotation.y = 0.4;
-    t2.rotation.y = 1.1;
-    t3.rotation.y = 2.0;
-    g.add(trunk, t1, t2, t3);
-    g.scale.setScalar(scale);
-    return g;
+    g.visible = false;
+
+    const pL = new THREE.Mesh(portalPillarGeo, portalMat);
+    const pR = new THREE.Mesh(portalPillarGeo, portalMat);
+    const beam = new THREE.Mesh(portalArchGeo, portalMat);
+    const crestMatClone = trackDispose(portalGlowMat.clone());
+    const crest = new THREE.Mesh(portalCrestGeo, crestMatClone);
+    const stripL = new THREE.Mesh(portalSideStripGeo, crestMatClone);
+    const stripR = new THREE.Mesh(portalSideStripGeo, crestMatClone);
+    const capL = new THREE.Mesh(portalCapGeo, portalMat);
+    const capR = new THREE.Mesh(portalCapGeo, portalMat);
+    const beaconL = new THREE.Mesh(trackDispose(new THREE.SphereGeometry(2.6, 8, 8)), crestMatClone);
+    const beaconR = new THREE.Mesh(trackDispose(new THREE.SphereGeometry(2.6, 8, 8)), crestMatClone);
+
+    g.add(pL, pR, beam, crest, stripL, stripR, capL, capR, beaconL, beaconR);
+    rootGroup.add(g);
+
+    portalGroupList.push({
+      group: g,
+      pL,
+      pR,
+      beam,
+      crest,
+      stripL,
+      stripR,
+      capL,
+      capR,
+      beaconL,
+      beaconR,
+      crestMat: crestMatClone,
+      portalK: -1
+    });
   }
 
-  // Bridge materials & shared primitive geometries
-  const bridgeConcreteMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: C.CONCRETE_LIGHT,
-      roughness: 0.8,
-      metalness: 0.04,
-      map: textures.bridgeMap || null,
-      bumpMap: textures.bridgeBump || null,
-      bumpScale: textures.bridgeBump ? 0.28 : 0
-    })
-  );
-  const bridgeWeatheredMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: C.CONCRETE_WEATHERED,
-      roughness: 0.88,
-      metalness: 0.05
-    })
-  );
-  const bridgeSteelMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: C.STEEL_DARK,
-      roughness: 0.48,
-      metalness: 0.52
-    })
-  );
-  const bridgeAccentMat = trackMat(
-    new THREE.MeshStandardMaterial({
-      color: C.WARNING_STRIPE,
-      roughness: 0.55,
-      metalness: 0.1
-    })
-  );
-  const bridgeDeckGeo = trackGeo(new THREE.BoxGeometry(240, 2.3, 13.5));
-  const bridgeRailGeo = trackGeo(new THREE.BoxGeometry(240, 0.9, 0.55));
-  const bridgeGirderGeo = trackGeo(new THREE.BoxGeometry(240, 1.35, 10.6));
-  const bridgePierGeo = trackGeo(new THREE.CylinderGeometry(3.2, 4.35, 31.0, 8));
-  bridgePierGeo.translate(0, 15.5, 0);
-  const bridgePierCapGeo = trackGeo(new THREE.BoxGeometry(7.2, 2.2, 13.6));
-  const bridgeFootingGeo = trackGeo(new THREE.CylinderGeometry(5.1, 6.2, 3.4, 8));
-  bridgeFootingGeo.translate(0, 1.5, 0);
-  const bridgeBandGeo = trackGeo(new THREE.CylinderGeometry(3.75, 3.85, 1.1, 8));
-  const bridgeTowerPylonGeo = trackGeo(new THREE.BoxGeometry(2.1, 34, 2.2));
-  const bridgeTowerCrossGeo = trackGeo(new THREE.BoxGeometry(10.8, 1.6, 1.7));
-  const hangerGeo = trackGeo(new THREE.CylinderGeometry(0.14, 0.14, 1.0, 4));
-  const unitBoxGeo = trackGeo(new THREE.BoxGeometry(1, 1, 1));
-
-  function createFoamMesh(radiusX, radiusZ, phase) {
-    const m = new THREE.Mesh(foamGeo, foamMat);
-    m.scale.set(radiusX, 1, radiusZ);
-    m.position.y = W.OCEAN_Y + 0.14;
-    m.rotation.y = phase;
-    return m;
-  }
-
-  // =========================================================================
-  // 5. SUBTLE OUTER WIND-STREAK PARTICLES (sense of speed)
-  // =========================================================================
-  const WIND_COUNT = 40;
-  const windGeo = trackGeo(new THREE.BoxGeometry(0.14, 0.08, 15.0));
-  const windMat = trackMat(
-    new THREE.MeshBasicMaterial({
+  // ---------------------------------------------------------------------------
+  // 7. Blazing Speed FX: Subtle Peripheral Air-Speed Streaks & Biome Particles
+  // ---------------------------------------------------------------------------
+  const STREAK_COUNT = isMobile ? 36 : 52;
+  const streakGeo = trackDispose(new THREE.PlaneGeometry(0.15, 22));
+  streakGeo.rotateX(Math.PI / 2);
+  const streakMat = trackDispose(
+    new THREE.MeshBasicNodeMaterial({
       color: 0xffffff,
       transparent: true,
-      opacity: 0.24,
-      depthWrite: false
+      opacity: 0.14,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide
     })
   );
-  const windGroup = new THREE.Group();
-  const windItems = [];
-  const windRng = createRng(909);
-  for (let i = 0; i < WIND_COUNT; i++) {
-    const mesh = new THREE.Mesh(windGeo, windMat);
-    const side = i % 2 === 0 ? -1 : 1;
-    const x = side * (22 + windRng() * 28);
-    const y = 6 + windRng() * 22;
-    const z = -windRng() * 280;
-    const speedMul = 0.8 + windRng() * 0.5;
-    mesh.position.set(x, y, z);
-    mesh.scale.z = 0.65 + windRng() * 0.85;
-    windGroup.add(mesh);
-    windItems.push({ mesh, side, x, y, z, speedMul });
-  }
-  scene.add(windGroup);
+  const streakMesh = new THREE.InstancedMesh(streakGeo, streakMat, STREAK_COUNT);
+  streakMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  streakMesh.frustumCulled = false;
+  rootGroup.add(streakMesh);
 
-  // =========================================================================
-  // 6. SECTION INFO & HARD SOLVABILITY ROUTE PLANNER
-  // =========================================================================
-  function getSectionInfo(distance) {
-    const d = Math.max(0, distance);
-    const cycle = Math.floor(d / CYCLE_LENGTH);
-    const cycleDist = d % CYCLE_LENGTH;
-    let index = 0;
-    for (let i = 0; i < SECTION_DEFS.length; i++) {
-      if (cycleDist >= SECTION_DEFS[i].start && cycleDist < SECTION_DEFS[i].end) {
-        index = i;
-        break;
-      }
-    }
-    const def = SECTION_DEFS[index];
-    const progress = clamp((cycleDist - def.start) / (def.end - def.start), 0, 1);
-    const intensity = clamp(d / 2600, 0, 1);
-    return { name: def.name, index, cycle, progress, intensity };
-  }
-
-  // Opening half-width narrows smoothly with distance from 15.5 (31u wide) to >= 9.0 (18u wide vs 9.6 wingspan)
-  function getOpeningHalfWidthAtDistance(dist) {
-    const t = clamp((dist - 280) / 2300, 0, 1);
-    return Math.max(9.0, lerp(15.5, 9.0, Math.pow(t, 0.82)));
-  }
-
-  let routeRng = createRng(20261218);
-  let activeChunks = new Map();
-  let safeWaypoints = [];
-  let lastSafeX = 0;
-  let lastSafeHalfW = 24;
-  let lastGateZ = 0;
-  let nextChunkToBuild = 0;
-
-  function resetPlanner() {
-    routeRng = createRng(20261218 + Math.floor(Math.random() * 100000));
-    lastSafeX = 0;
-    lastSafeHalfW = 24;
-    lastGateZ = 0;
-    nextChunkToBuild = 0;
-    safeWaypoints = [
-      { z: 60, x: 0, halfWidth: 26 },
-      { z: 0, x: 0, halfWidth: 24 }
-    ];
-  }
-
-  /**
-   * Evaluates interpolated safe centerline X and half-width at any Z.
-   */
-  function sampleSafeRibbon(z) {
-    const pts = safeWaypoints;
-    if (pts.length === 0) return { x: 0, halfWidth: 24 };
-    if (z >= pts[0].z) return { x: pts[0].x, halfWidth: pts[0].halfWidth };
-    const last = pts[pts.length - 1];
-    if (z <= last.z) return { x: last.x, halfWidth: last.halfWidth };
-
-    // pts are sorted descending by z (nearest first, farthest ahead last)
-    let lo = 0;
-    let hi = pts.length - 1;
-    while (hi - lo > 1) {
-      const mid = (lo + hi) >> 1;
-      if (pts[mid].z >= z) lo = mid;
-      else hi = mid;
-    }
-    const a = pts[lo];
-    const b = pts[hi];
-    const span = a.z - b.z;
-    const t = span > 0.0001 ? clamp((a.z - z) / span, 0, 1) : 0;
-    const st = smoothstep(t);
-    return {
-      x: lerp(a.x, b.x, st),
-      halfWidth: Math.min(a.halfWidth, b.halfWidth) * 0.15 + lerp(a.halfWidth, b.halfWidth, t) * 0.85
-    };
-  }
-
-  function getSafeXAt(z) {
-    return sampleSafeRibbon(z).x;
-  }
-
-  /**
-   * Guarantees that a circle (x, z, r) does not intrude into the interpolated
-   * safe flight ribbon connecting every consecutive gate waypoint.
-   */
-  function isClearOfSafeRibbon(x, z, r, margin = 1.0) {
-    const zSamples = [z - r, z, z + r];
-    for (let i = 0; i < zSamples.length; i++) {
-      const rib = sampleSafeRibbon(zSamples[i]);
-      if (Math.abs(x - rib.x) < rib.halfWidth + r + margin) {
-        return false;
-      }
-    }
-    return true;
-  }
-
-  /**
-   * Advances the guaranteed-solvable safe line to a new gate Z ahead of lastGateZ.
-   * Uses <= 48% of MAX_LATERAL_SPEED so the player can always steer smoothly through.
-   */
-  function advanceSafeGate(gateZ, corridorHalfW, biasDir = 0, extraHalfW = 0) {
-    const dz = Math.max(10, lastGateZ - gateZ);
-    const travelTime = dz / W.FORWARD_SPEED;
-    const maxShift = Math.min(26, 0.48 * W.MAX_LATERAL_SPEED * travelTime);
-
-    const dist = Math.max(0, -gateZ);
-    const openingHalfW = Math.max(9.0, getOpeningHalfWidthAtDistance(dist) + extraHalfW);
-    const safeLimit = Math.max(6, Math.min(24.5, corridorHalfW - openingHalfW - 2.0));
-
-    let minX = Math.max(-safeLimit, lastSafeX - maxShift);
-    let maxX = Math.min(safeLimit, lastSafeX + maxShift);
-    if (minX > maxX) {
-      const mid = clamp(lastSafeX, -safeLimit, safeLimit);
-      minX = mid;
-      maxX = mid;
-    }
-
-    let nextX;
-    if (biasDir !== 0) {
-      const desired = clamp(lastSafeX + biasDir * maxShift * (0.62 + routeRng() * 0.3), minX, maxX);
-      nextX = desired;
-    } else {
-      // Pick a lively sweeping curve rather than hugging dead-center every time
-      let candidate = lerp(minX, maxX, routeRng());
-      if (maxX - minX > 10 && Math.abs(candidate - lastSafeX) < 5.0) {
-        const pushRight = lastSafeX <= 0;
-        candidate = pushRight ? Math.min(maxX, lastSafeX + 6 + routeRng() * 6) : Math.max(minX, lastSafeX - 6 - routeRng() * 6);
-      }
-      nextX = clamp(candidate, minX, maxX);
-    }
-
-    // Clamp strictly for safety
-    nextX = clamp(nextX, -safeLimit, safeLimit);
-
-    safeWaypoints.push({ z: gateZ, x: nextX, halfWidth: openingHalfW });
-    lastSafeX = nextX;
-    lastSafeHalfW = openingHalfW;
-    lastGateZ = gateZ;
-
-    return { z: gateZ, safeX: nextX, halfWidth: openingHalfW };
-  }
-
-  // =========================================================================
-  // 7. CHUNK BUILDERS (rock formations, trees, bridges, colliders)
-  // =========================================================================
-  function addSeaStack(group, colliders, chunkFoams, x, z, radius, height, rng, addCollider = true) {
-    const geo = stackGeos[Math.floor(rng() * stackGeos.length)];
-    const mesh = new THREE.Mesh(geo, rockMat);
-    mesh.position.set(x, W.OCEAN_Y - 0.8, z);
-    mesh.scale.set(radius, height + 0.8, radius * (0.88 + rng() * 0.24));
-    mesh.rotation.y = rng() * Math.PI * 2;
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    group.add(mesh);
-
-    // Optional pine perched atop wide sea stacks
-    if (height > 20 && radius > 5.0 && rng() > 0.35) {
-      const pineCount = 1 + (rng() > 0.6 ? 1 : 0);
-      for (let i = 0; i < pineCount; i++) {
-        const p = createCoastalPine(0.75 + rng() * 0.55, Math.floor(rng() * 3));
-        p.position.set(
-          x + (rng() - 0.5) * radius * 0.45,
-          W.OCEAN_Y + height * 0.88,
-          z + (rng() - 0.5) * radius * 0.45
-        );
-        p.rotation.y = rng() * Math.PI * 2;
-        group.add(p);
-      }
-    }
-
-    const foam = createFoamMesh(radius * 1.16, radius * 1.12, rng() * Math.PI * 2);
-    foam.position.x = x;
-    foam.position.z = z;
-    group.add(foam);
-    chunkFoams.push(foam);
-
-    if (addCollider) {
-      // Inset cylinder slightly relative to visual stack so grazing edges feels fair
-      colliders.push({
-        type: 'cylinder',
-        x,
-        z,
-        r: Math.max(2.2, radius * 0.82),
-        maxY: W.OCEAN_Y + height * 0.94
-      });
-    }
-  }
-
-  function addIsland(group, chunkFoams, x, z, radius, height, rng) {
-    const geo = islandGeos[Math.floor(rng() * islandGeos.length)];
-    const mesh = new THREE.Mesh(geo, rockMat);
-    mesh.position.set(x, W.OCEAN_Y - 1.2, z);
-    mesh.scale.set(radius, height + 1.2, radius * (0.9 + rng() * 0.3));
-    mesh.rotation.y = rng() * Math.PI * 2;
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    group.add(mesh);
-
-    // Scenic pine grove on top of the plateau
-    const treeCount = 2 + Math.floor(rng() * 4);
-    for (let i = 0; i < treeCount; i++) {
-      const ang = rng() * Math.PI * 2;
-      const distR = rng() * radius * 0.46;
-      const pine = createCoastalPine(0.95 + rng() * 0.9, Math.floor(rng() * 3));
-      pine.position.set(
-        x + Math.cos(ang) * distR,
-        W.OCEAN_Y + height * (0.86 + rng() * 0.06),
-        z + Math.sin(ang) * distR
-      );
-      pine.rotation.y = rng() * Math.PI * 2;
-      group.add(pine);
-    }
-
-    const foam = createFoamMesh(radius * 1.22, radius * 1.18, rng() * Math.PI * 2);
-    foam.position.x = x;
-    foam.position.z = z;
-    group.add(foam);
-    chunkFoams.push(foam);
-  }
-
-  function addFlankingCliff(group, colliders, chunkFoams, side, innerEdgeX, z, depthZ, height, rng, addCollider = true) {
-    const geo = cliffGeos[Math.floor(rng() * cliffGeos.length)];
-    const widthX = 22 + rng() * 14;
-    // Account for baseRadius (~1.3) + ridge/shelf displacement (~0.15) so inner rock face sits cleanly at innerEdgeX
-    const centerX = side * (innerEdgeX + widthX * 1.18);
-    const mesh = new THREE.Mesh(geo, rockMat);
-    mesh.position.set(centerX, W.OCEAN_Y - 2.0, z);
-    mesh.scale.set(widthX, height + 2.0, depthZ * 0.56);
-    mesh.rotation.y = (rng() - 0.5) * 0.24 + (side < 0 ? 0 : Math.PI);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
-    group.add(mesh);
-
-    // Add coastal pines along the cliff shoulder
-    const pineCount = 2 + Math.floor(rng() * 3);
-    for (let i = 0; i < pineCount; i++) {
-      const pine = createCoastalPine(1.1 + rng() * 0.95, Math.floor(rng() * 3));
-      pine.position.set(
-        centerX + (rng() - 0.5) * widthX * 0.9,
-        W.OCEAN_Y + height * (0.88 + rng() * 0.07),
-        z + (rng() - 0.5) * depthZ * 0.52
-      );
-      pine.rotation.y = rng() * Math.PI * 2;
-      group.add(pine);
-    }
-
-    // Subtle surf band hugging the cliff waterline
-    const foam = createFoamMesh(widthX * 0.96, depthZ * 0.56, rng() * 0.25);
-    foam.position.x = centerX;
-    foam.position.z = z;
-    group.add(foam);
-    chunkFoams.push(foam);
-
-    if (addCollider) {
-      // Conservative outer wall collider matching the inner rock face
-      const faceX = side * innerEdgeX;
-      if (side < 0) {
-        colliders.push({
-          type: 'box',
-          minX: faceX - 48,
-          maxX: faceX - 1.5,
-          minY: W.OCEAN_Y,
-          maxY: W.OCEAN_Y + height,
-          minZ: z - depthZ * 0.40,
-          maxZ: z + depthZ * 0.40
-        });
-      } else {
-        colliders.push({
-          type: 'box',
-          minX: faceX + 1.5,
-          maxX: faceX + 48,
-          minY: W.OCEAN_Y,
-          maxY: W.OCEAN_Y + height,
-          minZ: z - depthZ * 0.40,
-          maxZ: z + depthZ * 0.40
-        });
-      }
-    }
-  }
-
-  /**
-   * Builds a sweeping sunlit coastal bridge high across the fjord (deck bottom ~Y=29.1,
-   * far above flight altitude Y=16). Massive concrete piers clearly frame the flight gate!
-   */
-  function addCoastalBridge(group, colliders, chunkFoams, z, safeX, openingHalfW, style, rng) {
-    const deckY = 30.8;
-    const bridgeGroup = new THREE.Group();
-    bridgeGroup.position.set(0, 0, z);
-
-    // Main roadway deck and steel underside girder
-    const deck = new THREE.Mesh(bridgeDeckGeo, bridgeConcreteMat);
-    deck.position.y = deckY;
-    deck.castShadow = true;
-    deck.receiveShadow = true;
-    bridgeGroup.add(deck);
-
-    const girder = new THREE.Mesh(bridgeGirderGeo, bridgeSteelMat);
-    girder.position.y = deckY - 1.75;
-    girder.castShadow = true;
-    bridgeGroup.add(girder);
-
-    const railF = new THREE.Mesh(bridgeRailGeo, bridgeSteelMat);
-    railF.position.set(0, deckY + 1.55, 6.4);
-    const railB = new THREE.Mesh(bridgeRailGeo, bridgeSteelMat);
-    railB.position.set(0, deckY + 1.55, -6.4);
-    bridgeGroup.add(railF, railB);
-
-    // Safety clearance collider for overhead deck
-    colliders.push({
-      type: 'box',
-      minX: -120,
-      maxX: 120,
-      minY: deckY - 2.4,
-      maxY: deckY + 3.0,
-      minZ: z - 6.6,
-      maxZ: z + 6.6
+  const streakSeeds = [];
+  const streakRand = mulberry32(9901);
+  for (let i = 0; i < STREAK_COUNT; i++) {
+    streakSeeds.push({
+      side: i % 2 === 0 ? -1 : 1,
+      distFromEdge: 0.4 + streakRand() * 6.5,
+      y: 7.5 + streakRand() * 34,
+      sOff: streakRand() * 280,
+      len: 0.70 + streakRand() * 0.95,
+      speedMul: 0.9 + streakRand() * 0.5
     });
-
-    // Place framing main piers cleanly outside [safeX - openingHalfW, safeX + openingHalfW]
-    const pierRadius = 4.2;
-    const pierClearDist = openingHalfW + pierRadius + 2.2;
-    const leftPierX = safeX - pierClearDist;
-    const rightPierX = safeX + pierClearDist;
-    const pierXs = [leftPierX, rightPierX];
-
-    // Add outer support piers where there's room
-    if (leftPierX - 28 > -82) pierXs.push(leftPierX - 28);
-    if (rightPierX + 28 < 82) pierXs.push(rightPierX + 28);
-
-    for (let i = 0; i < pierXs.length; i++) {
-      const px = pierXs[i];
-      if (px < -88 || px > 88) continue;
-
-      const pier = new THREE.Mesh(bridgePierGeo, bridgeConcreteMat);
-      pier.position.set(px, W.OCEAN_Y - 0.5, 0);
-      pier.castShadow = true;
-      pier.receiveShadow = true;
-      bridgeGroup.add(pier);
-
-      const footing = new THREE.Mesh(bridgeFootingGeo, bridgeWeatheredMat);
-      footing.position.set(px, W.OCEAN_Y - 0.5, 0);
-      footing.receiveShadow = true;
-      bridgeGroup.add(footing);
-
-      const cap = new THREE.Mesh(bridgePierCapGeo, bridgeWeatheredMat);
-      cap.position.set(px, deckY - 2.6, 0);
-      bridgeGroup.add(cap);
-
-      // Subtle coastal aviation warning stripe band on framing piers at flight altitude
-      if (i < 2) {
-        const band = new THREE.Mesh(bridgeBandGeo, bridgeAccentMat);
-        band.position.set(px, W.ALTITUDE, 0);
-        bridgeGroup.add(band);
-      }
-
-      const foam = createFoamMesh(5.8, 5.8, rng() * Math.PI * 2);
-      foam.position.set(px, W.OCEAN_Y + 0.14, z);
-      group.add(foam);
-      chunkFoams.push(foam);
-
-      // Slightly inset pier collider so close under-bridge passes feel thrilling & fair
-      colliders.push({
-        type: 'cylinder',
-        x: px,
-        z,
-        r: 3.4,
-        maxY: deckY
-      });
-    }
-
-    if (style === 0) {
-      // Suspension towers above the two framing piers + sweeping main cables
-      const towerTopY = deckY + 34;
-      for (let i = 0; i < 2; i++) {
-        const px = pierXs[i];
-        const pF = new THREE.Mesh(bridgeTowerPylonGeo, bridgeConcreteMat);
-        pF.position.set(px, deckY + 17, 5.4);
-        const pB = new THREE.Mesh(bridgeTowerPylonGeo, bridgeConcreteMat);
-        pB.position.set(px, deckY + 17, -5.4);
-        pF.castShadow = true;
-        pB.castShadow = true;
-        bridgeGroup.add(pF, pB);
-
-        const c1 = new THREE.Mesh(bridgeTowerCrossGeo, bridgeSteelMat);
-        c1.position.set(px, deckY + 16, 0);
-        c1.rotation.y = Math.PI / 2;
-        const c2 = new THREE.Mesh(bridgeTowerCrossGeo, bridgeSteelMat);
-        c2.position.set(px, deckY + 29, 0);
-        c2.rotation.y = Math.PI / 2;
-        bridgeGroup.add(c1, c2);
-      }
-
-      // Sweeping parabolic main suspension cables between the two framing towers
-      const segs = 12;
-      for (const zSide of [-5.4, 5.4]) {
-        for (let s = 0; s < segs; s++) {
-          const t0 = s / segs;
-          const t1 = (s + 1) / segs;
-          const x0 = lerp(leftPierX, rightPierX, t0);
-          const x1 = lerp(leftPierX, rightPierX, t1);
-          const y0 = deckY + 5.5 + (towerTopY - (deckY + 5.5)) * Math.pow(t0 * 2 - 1, 2);
-          const y1 = deckY + 5.5 + (towerTopY - (deckY + 5.5)) * Math.pow(t1 * 2 - 1, 2);
-          const dx = x1 - x0;
-          const dy = y1 - y0;
-          const len = Math.hypot(dx, dy);
-          const seg = new THREE.Mesh(unitBoxGeo, bridgeSteelMat);
-          seg.scale.set(len + 0.2, 0.55, 0.55);
-          seg.position.set((x0 + x1) * 0.5, (y0 + y1) * 0.5, zSide);
-          seg.rotation.z = Math.atan2(dy, dx);
-          bridgeGroup.add(seg);
-
-          // Vertical hanger cables every step
-          if (s > 0) {
-            const hLen = Math.max(0.5, y0 - deckY);
-            const hanger = new THREE.Mesh(hangerGeo, bridgeSteelMat);
-            hanger.scale.y = hLen;
-            hanger.position.set(x0, deckY + hLen * 0.5, zSide);
-            bridgeGroup.add(hanger);
-          }
-        }
-
-        // Graceful outer backstay cables from each tower down to the far deck
-        for (const dir of [-1, 1]) {
-          const tx = dir < 0 ? leftPierX : rightPierX;
-          const anchorX = tx + dir * 56;
-          const bsSegs = 5;
-          for (let s = 0; s < bsSegs; s++) {
-            const t0 = s / bsSegs;
-            const t1 = (s + 1) / bsSegs;
-            const x0 = lerp(tx, anchorX, t0);
-            const x1 = lerp(tx, anchorX, t1);
-            const y0 = lerp(towerTopY, deckY + 1.5, Math.pow(t0, 0.85));
-            const y1 = lerp(towerTopY, deckY + 1.5, Math.pow(t1, 0.85));
-            const dx = x1 - x0;
-            const dy = y1 - y0;
-            const seg = new THREE.Mesh(unitBoxGeo, bridgeSteelMat);
-            seg.scale.set(Math.hypot(dx, dy) + 0.2, 0.5, 0.5);
-            seg.position.set((x0 + x1) * 0.5, (y0 + y1) * 0.5, zSide);
-            seg.rotation.z = Math.atan2(dy, dx);
-            bridgeGroup.add(seg);
-          }
-        }
-      }
-    } else {
-      // Sweeping high steel arch bridge framing the center span above the deck
-      const archRise = 21;
-      const segs = 14;
-      for (const zSide of [-5.2, 5.2]) {
-        for (let s = 0; s < segs; s++) {
-          const t0 = s / segs;
-          const t1 = (s + 1) / segs;
-          const x0 = lerp(leftPierX, rightPierX, t0);
-          const x1 = lerp(leftPierX, rightPierX, t1);
-          const y0 = deckY + archRise * (1 - Math.pow(t0 * 2 - 1, 2));
-          const y1 = deckY + archRise * (1 - Math.pow(t1 * 2 - 1, 2));
-          const dx = x1 - x0;
-          const dy = y1 - y0;
-          const len = Math.hypot(dx, dy);
-          const rib = new THREE.Mesh(unitBoxGeo, bridgeSteelMat);
-          rib.scale.set(len + 0.25, 1.05, 0.9);
-          rib.position.set((x0 + x1) * 0.5, (y0 + y1) * 0.5, zSide);
-          rib.rotation.z = Math.atan2(dy, dx);
-          bridgeGroup.add(rib);
-
-          if (s > 0 && s < segs && s % 2 === 0) {
-            const hLen = Math.max(0.5, y0 - deckY);
-            const strut = new THREE.Mesh(hangerGeo, bridgeConcreteMat);
-            strut.scale.set(1.6, hLen, 1.6);
-            strut.position.set(x0, deckY + hLen * 0.5, zSide);
-            bridgeGroup.add(strut);
-          }
-        }
-      }
-    }
-
-    group.add(bridgeGroup);
   }
 
-  /**
-   * Builds a sculpted natural rock gate row with guaranteed clear opening
-   * centered at (gate.safeX, gate.z) with full width >= 2 * gate.halfWidth.
-   */
-  function addRockGate(group, colliders, chunkFoams, gate, corridorHalfW, rng, style = 'stacks') {
-    const gapLeft = gate.safeX - gate.halfWidth;
-    const gapRight = gate.safeX + gate.halfWidth;
+  const MOTE_COUNT = isMobile ? 84 : 132;
+  const moteGeo = trackDispose(new THREE.PlaneGeometry(0.58, 0.58));
+  const moteMat = trackDispose(
+    new THREE.MeshBasicNodeMaterial({
+      map: textures.softParticle || fallbackWhite,
+      color: 0xfff0d4,
+      transparent: true,
+      opacity: 0.62,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide
+    })
+  );
+  const moteMesh = new THREE.InstancedMesh(moteGeo, moteMat, MOTE_COUNT);
+  moteMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  moteMesh.frustumCulled = false;
+  rootGroup.add(moteMesh);
 
-    // Place framing rock pillar on each side (only if inside outer wall bounds and clear of safe ribbon)
-    const leftMargin = 2.0;
-    const leftRadius = clamp(4.8 + rng() * 3.0, 4.4, 7.6);
-    const leftX = gapLeft - leftRadius - leftMargin;
-    const leftZ = gate.z + (rng() - 0.5) * 4;
-    if (leftX + leftRadius < gapLeft - 0.8 && leftX > -corridorHalfW - 4 && isClearOfSafeRibbon(leftX, leftZ, leftRadius * 0.86, 1.0)) {
-      const h = style === 'canyon' ? 38 + rng() * 24 : 26 + rng() * 24;
-      addSeaStack(group, colliders, chunkFoams, leftX, leftZ, leftRadius, h, rng, true);
+  const moteSeeds = [];
+  const moteRand = mulberry32(4417);
+  for (let i = 0; i < MOTE_COUNT; i++) {
+    moteSeeds.push({
+      lat: (moteRand() * 2 - 1) * 38,
+      y: 2.0 + moteRand() * 29,
+      sOff: moteRand() * 220,
+      driftPhase: moteRand() * Math.PI * 2,
+      size: 0.55 + moteRand() * 1.25
+    });
+  }
 
-      // Fill further left if there's a big gap before the outer cliff wall
-      const extraLeftX = leftX - leftRadius - 7.5 - rng() * 4.5;
-      if (extraLeftX > -corridorHalfW - 2) {
-        const er = 4.6 + rng() * 3.2;
-        const extraLeftZ = gate.z + (rng() - 0.5) * 8;
-        if (isClearOfSafeRibbon(extraLeftX, extraLeftZ, er * 0.86, 1.2)) {
-          addSeaStack(group, colliders, chunkFoams, extraLeftX, extraLeftZ, er, 22 + rng() * 22, rng, true);
-        }
-      }
-    }
+  // Dirty flags for InstancedMesh uploads (only flush when a segment recycles!)
+  let propsDirty = false;
+  const markPropsDirty = () => {
+    propsDirty = true;
+  };
 
-    const rightRadius = clamp(4.8 + rng() * 3.0, 4.4, 7.6);
-    const rightX = gapRight + rightRadius + leftMargin;
-    const rightZ = gate.z + (rng() - 0.5) * 4;
-    if (rightX - rightRadius > gapRight + 0.8 && rightX < corridorHalfW + 4 && isClearOfSafeRibbon(rightX, rightZ, rightRadius * 0.86, 1.0)) {
-      const h = style === 'canyon' ? 38 + rng() * 24 : 26 + rng() * 24;
-      addSeaStack(group, colliders, chunkFoams, rightX, rightZ, rightRadius, h, rng, true);
+  function flushPropsDirty() {
+    if (!propsDirty) return;
+    propsDirty = false;
+    villaWallMesh.instanceMatrix.needsUpdate = true;
+    villaRoofMesh.instanceMatrix.needsUpdate = true;
+    treeCrownMesh.instanceMatrix.needsUpdate = true;
+    spireMesh.instanceMatrix.needsUpdate = true;
+    mesaMesh.instanceMatrix.needsUpdate = true;
+    iceFloeMesh.instanceMatrix.needsUpdate = true;
+    cityMesh.instanceMatrix.needsUpdate = true;
+    roofBeaconMesh.instanceMatrix.needsUpdate = true;
+    waterfallMesh.instanceMatrix.needsUpdate = true;
+    wfMistMesh.instanceMatrix.needsUpdate = true;
+    archSpanMesh.instanceMatrix.needsUpdate = true;
+    archLegMesh.instanceMatrix.needsUpdate = true;
+    neonGantryChord.instanceMatrix.needsUpdate = true;
+    neonGantryGlow.instanceMatrix.needsUpdate = true;
+    neonGantryCable.instanceMatrix.needsUpdate = true;
 
-      const extraRightX = rightX + rightRadius + 7.5 + rng() * 4.5;
-      if (extraRightX < corridorHalfW + 2) {
-        const er = 4.6 + rng() * 3.2;
-        const extraRightZ = gate.z + (rng() - 0.5) * 8;
-        if (isClearOfSafeRibbon(extraRightX, extraRightZ, er * 0.86, 1.2)) {
-          addSeaStack(group, colliders, chunkFoams, extraRightX, extraRightZ, er, 22 + rng() * 22, rng, true);
-        }
-      }
+    if (villaWallMesh.instanceColor) villaWallMesh.instanceColor.needsUpdate = true;
+    if (villaRoofMesh.instanceColor) villaRoofMesh.instanceColor.needsUpdate = true;
+    if (treeCrownMesh.instanceColor) treeCrownMesh.instanceColor.needsUpdate = true;
+    if (spireMesh.instanceColor) spireMesh.instanceColor.needsUpdate = true;
+    if (mesaMesh.instanceColor) mesaMesh.instanceColor.needsUpdate = true;
+    if (iceFloeMesh.instanceColor) iceFloeMesh.instanceColor.needsUpdate = true;
+    if (cityMesh.instanceColor) cityMesh.instanceColor.needsUpdate = true;
+    if (archSpanMesh.instanceColor) archSpanMesh.instanceColor.needsUpdate = true;
+    if (archLegMesh.instanceColor) archLegMesh.instanceColor.needsUpdate = true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // 8. Segment Builder (Wall Ribbons + Shoreline Foam + Biome Props)
+  // ---------------------------------------------------------------------------
+  function placeBoxMatrix(mesh, idx, px, py, pz, yaw, sx, sy, sz, colorHex) {
+    _euler.set(0, yaw, 0);
+    _quat.setFromEuler(_euler);
+    _pos.set(px, py, pz);
+    _scale.set(sx, sy, sz);
+    _mat4.compose(_pos, _quat, _scale);
+    mesh.setMatrixAt(idx, _mat4);
+    if (colorHex !== undefined) {
+      mesh.setColorAt(idx, _colorA.setHex(colorHex));
     }
   }
 
-  function buildChunk(chunkIndex) {
-    const chunkLen = W.CHUNK_LENGTH;
-    const zStart = -chunkIndex * chunkLen;
-    const zEnd = -(chunkIndex + 1) * chunkLen;
-    const zMid = (zStart + zEnd) * 0.5;
-    const distMid = -zMid;
+  function populateSegment(seg, segIdx) {
+    seg.segIdx = segIdx;
+    const sStart = segIdx * SEG_LEN;
+    const {
+      posArr,
+      normArr,
+      colArr,
+      uvArr,
+      posAttr,
+      normAttr,
+      colAttr,
+      uvAttr,
+      fPosArr,
+      fUvArr,
+      fPosAttr,
+      fUvAttr
+    } = seg;
 
-    const section = getSectionInfo(distMid);
-    const rng = createRng(7331 + chunkIndex * 997 + Math.floor(routeRng() * 10000));
+    // Sample cross-sections along [sStart, sStart + SEG_LEN]
+    let fOutBase = 0;
+    for (let j = 0; j <= SUB_Z; j++) {
+      const sCurr = sStart + (j / SUB_Z) * SEG_LEN;
+      const edgeStepIdx = segIdx * SUB_Z + j;
+      track.sample(sCurr, _segSample);
 
-    const group = new THREE.Group();
-    const colliders = [];
-    const chunkFoams = [];
+      const bA = BIOMES[_segSample.biomeIndex];
+      const bB = BIOMES[_segSample.nextBiomeIndex];
+      lerpBiome(bA, bB, _segSample.biomeBlend, _segBiome);
 
-    // Determine corridor wall tightness based on biome
-    const isCanyon = section.name === 'Canyon Narrows';
-    const isOpenIntro = chunkIndex < 2; // First 320m: wide, airy sunlit coastal vista!
-    const wallInnerBase = isCanyon ? 27.5 : isOpenIntro ? 58 : W.CORRIDOR_HALF_WIDTH + 3;
+      const hw = _segSample.halfWidth;
+      const cx = _segSample.x;
+      const cz = _segSample.z;
+      const rx = _segSample.rx;
+      const rz = _segSample.rz;
 
-    // 1. Plan guaranteed-solvable gates INSIDE this chunk FIRST so flanking cliffs respect safe ribbon
-    const gatesInChunk = [];
-    if (isOpenIntro) {
-      // Gentle welcoming centerline waypoint with huge clearance
-      gatesInChunk.push({ gate: advanceSafeGate(zEnd + 20, wallInnerBase, 0, 6.0), type: 'none' });
-    } else if (section.name === 'Open Coast') {
-      // Gentle forgiving sea-stack slalom (1 gate per chunk)
-      const g1 = advanceSafeGate(zStart - chunkLen * 0.52, wallInnerBase, 0, 2.2);
-      gatesInChunk.push({ gate: g1, type: 'slalom' });
-      const g2 = advanceSafeGate(zEnd + 16, wallInnerBase, 0, 2.0);
-      gatesInChunk.push({ gate: g2, type: 'none' });
-    } else if (section.name === 'Sea Stacks') {
-      // 2 dramatic sculpted rock gates per chunk with crisp sunlit gaps
-      const g1 = advanceSafeGate(zStart - chunkLen * 0.34, wallInnerBase, 0, 0.5);
-      const g2 = advanceSafeGate(zStart - chunkLen * 0.80, wallInnerBase, 0, 0.0);
-      gatesInChunk.push({ gate: g1, type: 'stacks' }, { gate: g2, type: 'stacks' });
-    } else if (section.name === 'Coastal Bridges') {
-      // Dramatic sweeping coastal bridge per chunk + optional flanking sea stack
-      const g1 = advanceSafeGate(zStart - chunkLen * 0.48, wallInnerBase, 0, 1.4);
-      gatesInChunk.push({ gate: g1, type: 'bridge', bridgeStyle: chunkIndex % 2 });
-      const g2 = advanceSafeGate(zEnd + 18, wallInnerBase, 0, 1.2);
-      gatesInChunk.push({ gate: g2, type: 'optional_stack' });
-    } else {
-      // Canyon Narrows: dramatic high fjord walls & alternating S-curve gates!
-      const sideA = chunkIndex % 2 === 0 ? -1 : 1;
-      const g1 = advanceSafeGate(zStart - chunkLen * 0.30, wallInnerBase + 1.5, sideA, -0.2);
-      const g2 = advanceSafeGate(zStart - chunkLen * 0.66, wallInnerBase + 1.0, -sideA, -0.3);
-      const g3 = advanceSafeGate(zStart - chunkLen * 0.94, wallInnerBase + 2.0, sideA * 0.5, 0.0);
-      gatesInChunk.push({ gate: g1, type: 'canyon' }, { gate: g2, type: 'canyon' }, { gate: g3, type: 'none' });
-    }
+      // Subtle strata wave variation for rich geological banding
+      const strataShift = Math.sin(sCurr * 0.032) * 3.8 + Math.cos(sCurr * 0.081) * 1.6;
 
-    // 2. Populate planned gates & obstacles
-    for (let i = 0; i < gatesInChunk.length; i++) {
-      const entry = gatesInChunk[i];
-      if (!entry || !entry.type || entry.type === 'none') continue;
+      for (let sideIdx = 0; sideIdx < 2; sideIdx++) {
+        const side = sideIdx === 0 ? -1 : 1;
+        computeWallProfile(edgeStepIdx, side, hw, WALL_H, _profOff, _profH);
 
-      if (entry.type === 'bridge') {
-        addCoastalBridge(group, colliders, chunkFoams, entry.gate.z, entry.gate.safeX, entry.gate.halfWidth, entry.bridgeStyle, rng);
-      } else if (entry.type === 'slalom') {
-        // Single off-center hero sea stack with massive sunlit bypass on the safe side
-        const placeLeft = entry.gate.safeX >= 0;
-        const sr = 5.4 + rng() * 2.2;
-        const sx = placeLeft
-          ? entry.gate.safeX - entry.gate.halfWidth - sr - 2.0
-          : entry.gate.safeX + entry.gate.halfWidth + sr + 2.0;
-        if (Math.abs(sx) < wallInnerBase - 1 && isClearOfSafeRibbon(sx, entry.gate.z, sr * 0.85, 1.5)) {
-          addSeaStack(group, colliders, chunkFoams, sx, entry.gate.z, sr, 24 + rng() * 22, rng, true);
-        }
-      } else if (entry.type === 'optional_stack') {
-        // Occasional lone scenic stack away from the bridge line
-        const placeLeft = entry.gate.safeX > 0;
-        const sr = 4.5 + rng() * 2.0;
-        const sx = placeLeft
-          ? entry.gate.safeX - entry.gate.halfWidth - sr - 4.0
-          : entry.gate.safeX + entry.gate.halfWidth + sr + 4.0;
-        if (Math.abs(sx) < wallInnerBase - 2 && isClearOfSafeRibbon(sx, entry.gate.z, sr * 0.85, 2.0)) {
-          addSeaStack(group, colliders, chunkFoams, sx, entry.gate.z, sr, 22 + rng() * 20, rng, true);
-        }
-      } else if (entry.type === 'stacks') {
-        addRockGate(group, colliders, chunkFoams, entry.gate, wallInnerBase, rng, 'stacks');
-      } else if (entry.type === 'canyon') {
-        addRockGate(group, colliders, chunkFoams, entry.gate, wallInnerBase + 1.5, rng, 'canyon');
-      }
-    }
+        const vertBase = sideIdx * VERTS_PER_SIDE + j * PROFILE_COUNT;
+        const vCoord = sCurr * 0.042;
 
-    // 3. Extra scenic mid-channel sea stacks (only if strictly clear of safe ribbon!)
-    if (!isOpenIntro && (section.name === 'Sea Stacks' || section.name === 'Open Coast')) {
-      const extraCount = section.name === 'Sea Stacks' ? 2 : 1;
-      for (let i = 0; i < extraCount; i++) {
-        const z = zStart - 24 - rng() * (chunkLen - 48);
-        const side = rng() > 0.5 ? 1 : -1;
-        const sr = 3.8 + rng() * 2.8;
-        const x = side * (16 + rng() * 20);
-        if (isClearOfSafeRibbon(x, z, sr * 0.9, 2.4)) {
-          addSeaStack(group, colliders, chunkFoams, x, z, sr, 18 + rng() * 24, rng, true);
-        }
-      }
-    }
+        for (let p = 0; p < PROFILE_COUNT; p++) {
+          const vIdx = vertBase + p;
+          const off = _profOff[p];
+          const py = _profH[p];
+          const px = cx + side * rx * off;
+          const pz = cz + side * rz * off;
 
-    // 4. Flanking sculpted coastal cliff walls (checked across 3 Z points so curves never pinch!)
-    const wallCount = isCanyon ? 4 : 3;
-    const stepZ = chunkLen / wallCount;
-    for (const side of [-1, 1]) {
-      for (let w = 0; w < wallCount; w++) {
-        const wz = zStart - (w + 0.5) * stepZ + (rng() - 0.5) * 12;
-        const depthZ = stepZ * (1.15 + rng() * 0.35);
-        let edgeX = wallInnerBase + (rng() - 0.3) * 10;
+          const p3 = vIdx * 3;
+          posArr[p3] = px;
+          posArr[p3 + 1] = py;
+          posArr[p3 + 2] = pz;
 
-        // Hard safety push across the full cliff Z span so S-curves never encroach on safe ribbon
-        const halfCheckZ = depthZ * 0.38;
-        for (const sz of [wz - halfCheckZ, wz, wz + halfCheckZ]) {
-          const rib = sampleSafeRibbon(sz);
-          const minRequiredEdge = side < 0
-            ? -(rib.x - rib.halfWidth - 3.5)
-            : (rib.x + rib.halfWidth + 3.5);
-          edgeX = Math.max(edgeX, minRequiredEdge);
-        }
-        edgeX = Math.max(edgeX, 24);
+          // UVs wrap naturally: U along arc distance, V along cliff height (matches horizontal strata!)
+          const p2 = vIdx * 2;
+          uvArr[p2] = vCoord;
+          uvArr[p2 + 1] = p * 0.42;
 
-        const cliffHeight = isCanyon
-          ? 58 + rng() * 44
-          : isOpenIntro
-            ? 22 + rng() * 22
-            : 36 + rng() * 34;
-        addFlankingCliff(group, colliders, chunkFoams, side, edgeX, wz, depthZ, cliffHeight, rng, !isOpenIntro || edgeX < 48);
-      }
-    }
-
-    // 5. Distant scenic coastal islands & outer vista stacks for rich parallax depth
-    const islandCount = isOpenIntro ? 4 : 3;
-    for (let i = 0; i < islandCount; i++) {
-      const side = i % 2 === 0 ? -1 : 1;
-      const ix = side * (62 + rng() * 98);
-      const iz = zStart - rng() * chunkLen;
-      const ir = 12 + rng() * 20;
-      const ih = 22 + rng() * 46;
-      addIsland(group, chunkFoams, ix, iz, ir, ih, rng);
-    }
-
-    // Decorative off-corridor foreground sea stacks during intro (strictly outside steering bounds)
-    if (isOpenIntro) {
-      for (const side of [-1, 1]) {
-        const sr = 4.8 + rng() * 2.5;
-        const sx = side * (W.JET_MAX_X + sr + 7.0 + rng() * 10);
-        const sz = zStart - 35 - rng() * 90;
-        addSeaStack(group, colliders, chunkFoams, sx, sz, sr, 22 + rng() * 20, rng, true);
-      }
-    }
-
-    worldGroup.add(group);
-    return { index: chunkIndex, zStart, zEnd, group, colliders, foams: chunkFoams };
-  }
-
-  function removeChunk(chunk) {
-    worldGroup.remove(chunk.group);
-    // All geometries and materials in chunks are shared from our archetype pool,
-    // so removing the group cleans up scene graph references cleanly with zero GPU churn.
-  }
-
-  function ensureChunksAround(jetZ) {
-    const currentChunk = Math.max(0, Math.floor(Math.max(0, -jetZ) / W.CHUNK_LENGTH));
-    const minChunk = Math.max(0, currentChunk - W.CHUNKS_BEHIND);
-    const maxChunk = currentChunk + W.VISIBLE_CHUNKS_AHEAD;
-
-    // Recycle chunks behind camera
-    for (const [idx, chunk] of activeChunks) {
-      if (idx < minChunk) {
-        removeChunk(chunk);
-        activeChunks.delete(idx);
-      }
-    }
-
-    // Build any missing chunks sequentially ahead so the safe ribbon stays strictly continuous
-    while (nextChunkToBuild <= maxChunk) {
-      const built = buildChunk(nextChunkToBuild);
-      activeChunks.set(nextChunkToBuild, built);
-      nextChunkToBuild++;
-    }
-
-    // Trim old waypoints far behind the camera
-    const pruneZ = -(minChunk - 1) * W.CHUNK_LENGTH + 80;
-    while (safeWaypoints.length > 4 && safeWaypoints[1].z > pruneZ) {
-      safeWaypoints.shift();
-    }
-  }
-
-  // Initialize starting vista immediately
-  resetPlanner();
-  ensureChunksAround(0);
-
-  // =========================================================================
-  // 8. FAST COLLISION CHECK (sphere vs chunk primitive cylinders & boxes)
-  // =========================================================================
-  function checkCollision(jetColliders) {
-    if (!jetColliders || jetColliders.length === 0) return null;
-
-    let minZ = Infinity;
-    let maxZ = -Infinity;
-    for (let i = 0; i < jetColliders.length; i++) {
-      const s = jetColliders[i];
-      if (s.y - s.r <= W.OCEAN_Y) {
-        return { type: 'ocean', x: s.x, y: W.OCEAN_Y, z: s.z };
-      }
-      if (s.z - s.r < minZ) minZ = s.z - s.r;
-      if (s.z + s.r > maxZ) maxZ = s.z + s.r;
-    }
-
-    const cStart = Math.max(0, Math.floor(Math.max(0, -maxZ) / W.CHUNK_LENGTH));
-    const cEnd = Math.max(0, Math.floor(Math.max(0, -minZ) / W.CHUNK_LENGTH));
-
-    for (let ci = cStart; ci <= cEnd; ci++) {
-      const chunk = activeChunks.get(ci);
-      if (!chunk) continue;
-      const cols = chunk.colliders;
-      for (let k = 0; k < cols.length; k++) {
-        const c = cols[k];
-        if (c.type === 'cylinder') {
-          for (let i = 0; i < jetColliders.length; i++) {
-            const s = jetColliders[i];
-            if (s.y - s.r > c.maxY) continue;
-            const dx = s.x - c.x;
-            const dz = s.z - c.z;
-            const hitR = c.r + s.r;
-            if (dx * dx + dz * dz <= hitR * hitR) {
-              return { type: 'rock', x: s.x, y: s.y, z: s.z };
-            }
+          // Rich geological biome vertex color banding (sRGB hex -> linear via Color!)
+          const hNorm = clampNum((py + strataShift * 0.4) / (WALL_H * 0.95), 0, 1);
+          if (p <= 1) {
+            // Wet dark tidal band right above waterline
+            _colorMix.setHex(_segBiome.wallDark).multiplyScalar(0.72);
+          } else if (p === 2) {
+            // Lower cliff catching bounce & curve rim
+            _colorA.setHex(_segBiome.wallMid);
+            _colorB.setHex(_segBiome.wallBase);
+            _colorMix.copy(_colorA).lerp(_colorB, 0.48);
+          } else if (p === 3 || p === 4) {
+            // Bold alternating geological strata bands
+            const band = 0.5 + 0.5 * Math.sin((py + strataShift) * 0.34);
+            _colorA.setHex(_segBiome.wallBase);
+            _colorB.setHex(_segBiome.wallMid);
+            _colorMix.copy(_colorB).lerp(_colorA, band * 0.85 + 0.15);
+          } else if (p === 5) {
+            // Sunlit upper cliff shelf highlight (guides eyes through turns!)
+            _colorA.setHex(_segBiome.wallRidge);
+            _colorB.setHex(_segBiome.wallRim);
+            _colorMix.copy(_colorA).lerp(_colorB, 0.42);
+          } else if (p === 6 || p === 7) {
+            // Cliff crown tinted with biome foliage/ridge mix
+            _colorA.setHex(_segBiome.wallRidge);
+            _colorB.setHex(_segBiome.foliageMain);
+            const foliageMix = _segBiome.id === 'arctic_glacier' ? 0.05 : _segBiome.id === 'dusk_skyline' ? 0.12 : _segBiome.id === 'crimson_canyon' ? 0.08 : 0.48;
+            _colorMix.copy(_colorA).lerp(_colorB, foliageMix);
+          } else if (p === 8) {
+            // Outer soaring mountain peak catching atmospheric rim
+            _colorA.setHex(_segBiome.outerRidge);
+            _colorB.setHex(_segBiome.wallRim);
+            _colorMix.copy(_colorA).lerp(_colorB, 0.25 + hNorm * 0.22);
+          } else {
+            _colorMix.setHex(_segBiome.outerRidge).multiplyScalar(0.8);
           }
-        } else if (c.type === 'box') {
-          for (let i = 0; i < jetColliders.length; i++) {
-            const s = jetColliders[i];
-            const cx = clamp(s.x, c.minX, c.maxX);
-            const cy = clamp(s.y, c.minY, c.maxY);
-            const cz = clamp(s.z, c.minZ, c.maxZ);
-            const dx = s.x - cx;
-            const dy = s.y - cy;
-            const dz = s.z - cz;
-            if (dx * dx + dy * dy + dz * dz <= s.r * s.r) {
-              return { type: 'cliff', x: s.x, y: s.y, z: s.z };
-            }
+
+          colArr[p3] = _colorMix.r;
+          colArr[p3 + 1] = _colorMix.g;
+          colArr[p3 + 2] = _colorMix.b;
+
+          // Seed initial normal pointing cleanly inward/upward (refined below!)
+          normArr[p3] = -side * rx * 0.82;
+          normArr[p3 + 1] = 0.52;
+          normArr[p3 + 2] = -side * rz * 0.82;
+        }
+
+        // Shoreline foam ribbon vertices hugging exact curving turn edge!
+        const foamBase = (sideIdx * (SUB_Z + 1) + j) * 2;
+        const innerOff = hw - 4.8;
+        const outerOff = hw + 0.5;
+        const fInIdx = foamBase * 3;
+        const fOutIdx = (foamBase + 1) * 3;
+
+        fPosArr[fInIdx] = cx + side * rx * innerOff;
+        fPosArr[fInIdx + 1] = WATER_Y + 0.38;
+        fPosArr[fInIdx + 2] = cz + side * rz * innerOff;
+
+        fPosArr[fOutIdx] = cx + side * rx * outerOff;
+        fPosArr[fOutIdx + 1] = WATER_Y + 0.82;
+        fPosArr[fOutIdx + 2] = cz + side * rz * outerOff;
+
+        const fuIn = foamBase * 2;
+        const fuOut = (foamBase + 1) * 2;
+        fUvArr[fuIn] = 0.0;
+        fUvArr[fuIn + 1] = sCurr * 0.08;
+        fUvArr[fuOut] = 1.0;
+        fUvArr[fuOut + 1] = sCurr * 0.08;
+        fOutBase++;
+      }
+    }
+
+    // Fast exact area-weighted vertex normal accumulation (zero GC, guarantees crisp shading!)
+    for (let k = 0; k < normArr.length; k++) normArr[k] = 0;
+    for (let i = 0; i < INDICES_PER_SEG; i += 3) {
+      const ia = wallIndices[i] * 3;
+      const ib = wallIndices[i + 1] * 3;
+      const ic = wallIndices[i + 2] * 3;
+
+      const e1x = posArr[ib] - posArr[ia];
+      const e1y = posArr[ib + 1] - posArr[ia + 1];
+      const e1z = posArr[ib + 2] - posArr[ia + 2];
+      const e2x = posArr[ic] - posArr[ia];
+      const e2y = posArr[ic + 1] - posArr[ia + 1];
+      const e2z = posArr[ic + 2] - posArr[ia + 2];
+
+      const nx = e1y * e2z - e1z * e2y;
+      const ny = e1z * e2x - e1x * e2z;
+      const nz = e1x * e2y - e1y * e2x;
+
+      normArr[ia] += nx; normArr[ia + 1] += ny; normArr[ia + 2] += nz;
+      normArr[ib] += nx; normArr[ib + 1] += ny; normArr[ib + 2] += nz;
+      normArr[ic] += nx; normArr[ic + 1] += ny; normArr[ic + 2] += nz;
+    }
+    for (let v = 0; v < VERTS_PER_SEG; v++) {
+      const p3 = v * 3;
+      const nx = normArr[p3];
+      const ny = normArr[p3 + 1];
+      const nz = normArr[p3 + 2];
+      const inv = 1 / (Math.hypot(nx, ny, nz) || 1);
+      normArr[p3] = nx * inv;
+      normArr[p3 + 1] = ny * inv;
+      normArr[p3 + 2] = nz * inv;
+    }
+
+    posAttr.needsUpdate = true;
+    normAttr.needsUpdate = true;
+    colAttr.needsUpdate = true;
+    uvAttr.needsUpdate = true;
+    fPosAttr.needsUpdate = true;
+    fUvAttr.needsUpdate = true;
+
+    // -------------------------------------------------------------------------
+    // Populate Biome Props for this segment slot (strictly outside path!)
+    // -------------------------------------------------------------------------
+    const slot = seg.slot;
+    const sMid = sStart + SEG_LEN * 0.5;
+    track.sample(sMid, _segSample);
+    const domBiomeIdx = _segSample.biomeBlend < 0.5 ? _segSample.biomeIndex : _segSample.nextBiomeIndex;
+    const domBiome = BIOMES[domBiomeIdx];
+    const hw = _segSample.halfWidth;
+    const mx = _segSample.x;
+    const mz = _segSample.z;
+    const mrx = _segSample.rx;
+    const mrz = _segSample.rz;
+    const mYaw = _segSample.yaw;
+    const nearPortal = track.getPortalDistance(sMid) < 62;
+
+    // Hide all prop slots belonging to this segment first
+    for (let k = 0; k < VILLAS_PER_SEG; k++) {
+      villaWallMesh.setMatrixAt(slot * VILLAS_PER_SEG + k, _hideMatrix);
+      villaRoofMesh.setMatrixAt(slot * VILLAS_PER_SEG + k, _hideMatrix);
+    }
+    for (let k = 0; k < TREES_PER_SEG; k++) {
+      treeCrownMesh.setMatrixAt(slot * TREES_PER_SEG + k, _hideMatrix);
+    }
+    for (let k = 0; k < SPIRES_PER_SEG; k++) {
+      spireMesh.setMatrixAt(slot * SPIRES_PER_SEG + k, _hideMatrix);
+    }
+    mesaMesh.setMatrixAt(slot, _hideMatrix);
+    for (let k = 0; k < FLOES_PER_SEG; k++) {
+      iceFloeMesh.setMatrixAt(slot * FLOES_PER_SEG + k, _hideMatrix);
+    }
+    for (let k = 0; k < CITIES_PER_SEG; k++) {
+      cityMesh.setMatrixAt(slot * CITIES_PER_SEG + k, _hideMatrix);
+      roofBeaconMesh.setMatrixAt(slot * CITIES_PER_SEG + k, _hideMatrix);
+    }
+    waterfallMesh.setMatrixAt(slot, _hideMatrix);
+    for (let m = 0; m < MISTS_PER_SEG; m++) {
+      wfMistMesh.setMatrixAt(slot * MISTS_PER_SEG + m, _hideMatrix);
+    }
+    archSpanMesh.setMatrixAt(slot, _hideMatrix);
+    archLegMesh.setMatrixAt(slot * 2, _hideMatrix);
+    archLegMesh.setMatrixAt(slot * 2 + 1, _hideMatrix);
+    neonGantryChord.setMatrixAt(slot, _hideMatrix);
+    neonGantryGlow.setMatrixAt(slot, _hideMatrix);
+    for (let c = 0; c < 4; c++) {
+      neonGantryCable.setMatrixAt(slot * 4 + c, _hideMatrix);
+    }
+
+    // Avoid cluttering right on top of monumental biome portals
+    if (!nearPortal && segIdx >= 0) {
+      const r0 = hash2i(segIdx, 101);
+      const r1 = hash2i(segIdx, 202);
+      const r2 = hash2i(segIdx, 303);
+
+      if (domBiome.id === 'golden_coast') {
+        computeWallProfile(segIdx * SUB_Z + 1, -1, hw, WALL_H, _profOff, _profH);
+        const crestYL = _profH[6];
+        computeWallProfile(segIdx * SUB_Z + 1, 1, hw, WALL_H, _profOff, _profH);
+        const crestYR = _profH[6];
+
+        // Pastel Mediterranean hillside villas nestled cleanly BACK onto the upper terrace shelf
+        const villaPalettes = [0xf4ead8, 0xedd3ac, 0xe8c4a4, 0xe9e4d8];
+        const roofPalettes = [0xb65e40, 0xc26e4a, 0x9f4f38];
+        for (let k = 0; k < VILLAS_PER_SEG; k++) {
+          const hk = hash2i(segIdx, 40 + k);
+          if (hk < 0.42) continue;
+          const side = k === 0 ? -1 : 1;
+          const off = hw + 18 + hk * 12;
+          const vw = 7.2 + hk * 5.2;
+          const vh = 6.0 + hash2i(segIdx, 60 + k) * 5.2;
+          const vd = 6.8 + hk * 4.4;
+          const crestY = side === -1 ? crestYL : crestYR;
+          const vy = Math.max(46, crestY - 4.0 + vh * 0.25);
+          const px = mx + side * mrx * off;
+          const pz = mz + side * mrz * off;
+          const wallCol = villaPalettes[(Math.abs(segIdx) + k) % villaPalettes.length];
+          const roofCol = roofPalettes[(Math.abs(segIdx) + k) % roofPalettes.length];
+          placeBoxMatrix(villaWallMesh, slot * VILLAS_PER_SEG + k, px, vy, pz, mYaw + (hk - 0.5) * 0.35, vw, vh, vd, wallCol);
+          placeBoxMatrix(villaRoofMesh, slot * VILLAS_PER_SEG + k, px, vy + vh * 0.5 + vh * 0.19, pz, mYaw + Math.PI * 0.25 + (hk - 0.5) * 0.35, vw * 1.06, vh * 0.46, vd * 1.06, roofCol);
+        }
+        // Cypress & coastal pine trees along ridge lines
+        for (let k = 0; k < TREES_PER_SEG; k++) {
+          const hk = hash2i(segIdx, 70 + k);
+          const side = k % 2 === 0 ? -1 : 1;
+          const off = hw + 11 + hk * 20;
+          const crestY = side === -1 ? crestYL : crestYR;
+          const ty = Math.max(44, crestY - 3.0);
+          const th = 9.5 + hk * 10.5;
+          const tr = 2.2 + hk * 2.4;
+          const sJit = (hash2i(segIdx, 90 + k) - 0.5) * SEG_LEN * 0.8;
+          const px = mx + _segSample.tx * sJit + side * mrx * off;
+          const pz = mz + _segSample.tz * sJit + side * mrz * off;
+          const col = k % 2 === 0 ? domBiome.foliageMain : domBiome.foliageAlt;
+          placeBoxMatrix(treeCrownMesh, slot * TREES_PER_SEG + k, px, ty + th * 0.45, pz, hk * 6.28, tr, th, tr, col);
+        }
+      } else if (domBiome.id === 'emerald_fjord') {
+        computeWallProfile(segIdx * SUB_Z + 1, -1, hw, WALL_H, _profOff, _profH);
+        const crestYL = _profH[6];
+        computeWallProfile(segIdx * SUB_Z + 1, 1, hw, WALL_H, _profOff, _profH);
+        const crestYR = _profH[6];
+
+        // Dense emerald jungle canopies crowning basalt cliffs
+        for (let k = 0; k < TREES_PER_SEG; k++) {
+          const hk = hash2i(segIdx, 110 + k);
+          const side = k % 2 === 0 ? -1 : 1;
+          const off = hw + 9 + hk * 20;
+          const crestY = side === -1 ? crestYL : crestYR;
+          const ty = Math.max(42, crestY - 4.0);
+          const th = 11.5 + hk * 12;
+          const tr = 4.6 + hk * 4.8;
+          const sJit = (hash2i(segIdx, 130 + k) - 0.5) * SEG_LEN * 0.85;
+          const px = mx + _segSample.tx * sJit + side * mrx * off;
+          const pz = mz + _segSample.tz * sJit + side * mrz * off;
+          const col = hk > 0.5 ? domBiome.foliageAlt : domBiome.foliageMain;
+          placeBoxMatrix(treeCrownMesh, slot * TREES_PER_SEG + k, px, ty + th * 0.36, pz, hk * 6.28, tr, th, tr, col);
+        }
+        // Dark volcanic rock spires rising behind inner walls
+        for (let k = 0; k < SPIRES_PER_SEG; k++) {
+          const hk = hash2i(segIdx, 140 + k);
+          if (hk < 0.35) continue;
+          const side = k % 2 === 0 ? -1 : 1;
+          const off = hw + 28 + hk * 38;
+          const sh = 38 + hk * 56;
+          const sr = 6.5 + hk * 8.0;
+          const px = mx + side * mrx * off;
+          const pz = mz + side * mrz * off;
+          placeBoxMatrix(spireMesh, slot * SPIRES_PER_SEG + k, px, 28 + sh * 0.45, pz, hk * 6.28, sr, sh, sr, 0x263236);
+        }
+        // Soft feathered translucent waterfalls pouring down cliff face with 3 billowing mist puffs!
+        if (r0 > 0.58) {
+          const side = r1 > 0.5 ? -1 : 1;
+          const wfOff = hw - 0.55;
+          const wfH = 44 + r2 * 18;
+          const wfW = 7.4 + r2 * 5.8;
+          const px = mx + side * mrx * wfOff;
+          const pz = mz + side * mrz * wfOff;
+          const wfYaw = mYaw + (side === -1 ? Math.PI * 0.5 : -Math.PI * 0.5);
+          placeBoxMatrix(waterfallMesh, slot, px, wfH * 0.46, pz, wfYaw, wfW, wfH, 2.2);
+          // 3 soft billowing spray mist puffs at ocean splash base (faced along track + side)
+          placeBoxMatrix(wfMistMesh, slot * MISTS_PER_SEG + 0, mx + side * mrx * (hw - 2.2), 3.6, mz + side * mrz * (hw - 2.2), mYaw, wfW * 2.4, 11.5, 1.0);
+          placeBoxMatrix(wfMistMesh, slot * MISTS_PER_SEG + 1, mx + _segSample.tx * 2.5 + side * mrx * (hw - 3.6), 5.2, mz + _segSample.tz * 2.5 + side * mrz * (hw - 3.6), wfYaw, wfW * 2.9, 13.5, 1.0);
+          placeBoxMatrix(wfMistMesh, slot * MISTS_PER_SEG + 2, mx - _segSample.tx * 2.2 + side * mrx * (hw - 1.8), 2.4, mz - _segSample.tz * 2.2 + side * mrz * (hw - 1.8), mYaw + 0.4, wfW * 2.1, 8.8, 1.0);
+        }
+      } else if (domBiome.id === 'crimson_canyon') {
+        // Towering stratified sandstone spires & mesas
+        for (let k = 0; k < SPIRES_PER_SEG; k++) {
+          const hk = hash2i(segIdx, 160 + k);
+          if (hk < 0.3) continue;
+          const side = k % 2 === 0 ? -1 : 1;
+          const off = hw + 24 + hk * 38;
+          const sh = 42 + hk * 62;
+          const sr = 8.0 + hk * 9.5;
+          const px = mx + side * mrx * off;
+          const pz = mz + side * mrz * off;
+          const col = hk > 0.55 ? 0xd9753b : 0xa34329;
+          placeBoxMatrix(spireMesh, slot * SPIRES_PER_SEG + k, px, 28 + sh * 0.45, pz, hk * 6.28, sr, sh, sr, col);
+        }
+        if (r0 > 0.35) {
+          const side = r1 > 0.5 ? -1 : 1;
+          const off = hw + 38 + r2 * 44;
+          const mh = 54 + r2 * 48;
+          const mr = 14 + r0 * 16;
+          placeBoxMatrix(mesaMesh, slot, mx + side * mrx * off, 24 + mh * 0.42, mz + side * mrz * off, r2 * 6.28, mr, mh, mr, 0xbf5832);
+        }
+        // Monumental Curved Natural Sandstone Arches (crown Y >= 48m, underside clears Y >= 36m!)
+        if (segIdx % 14 === 5) {
+          const span = hw * 2 + 28;
+          const archY = 44 + r2 * 7;
+          placeBoxMatrix(archSpanMesh, slot, mx, archY, mz, mYaw, span, 36, 12.5, 0xb8522f);
+          placeBoxMatrix(archLegMesh, slot * 2, mx - mrx * (hw + 11), archY * 0.42, mz - mrz * (hw + 11), mYaw, 15, archY + 2, 13, 0x993c22);
+          placeBoxMatrix(archLegMesh, slot * 2 + 1, mx + mrx * (hw + 11), archY * 0.42, mz + mrz * (hw + 11), mYaw, 15, archY + 2, 13, 0x993c22);
+        }
+      } else if (domBiome.id === 'arctic_glacier') {
+        // Faceted glowing cyan glacial ice spires
+        for (let k = 0; k < SPIRES_PER_SEG; k++) {
+          const hk = hash2i(segIdx, 210 + k);
+          const side = k % 2 === 0 ? -1 : 1;
+          const off = hw + 12 + hk * 32;
+          const sh = 34 + hk * 58;
+          const sr = 5.5 + hk * 8.5;
+          const px = mx + side * mrx * off;
+          const pz = mz + side * mrz * off;
+          const col = hk > 0.5 ? 0xd9f5ff : 0x7fd4ed;
+          placeBoxMatrix(spireMesh, slot * SPIRES_PER_SEG + k, px, 26 + sh * 0.42, pz, hk * 6.28, sr, sh, sr, col);
+        }
+        // Floating angular ice floes parked safely against cliff waterline
+        for (let k = 0; k < FLOES_PER_SEG; k++) {
+          const hk = hash2i(segIdx, 230 + k);
+          if (hk < 0.32) continue;
+          const side = k === 0 ? -1 : 1;
+          const off = hw + 0.6 + hk * 1.4;
+          const fw = 5.5 + hk * 5.0;
+          const fd = 4.2 + hk * 4.5;
+          const sJit = (hash2i(segIdx, 240 + k) - 0.5) * SEG_LEN * 0.6;
+          placeBoxMatrix(
+            iceFloeMesh,
+            slot * FLOES_PER_SEG + k,
+            mx + _segSample.tx * sJit + side * mrx * off,
+            WATER_Y + 0.45,
+            mz + _segSample.tz * sJit + side * mrz * off,
+            hk * 6.28,
+            fw,
+            1.4 + hk * 1.1,
+            fd
+          );
+        }
+      } else if (domBiome.id === 'dusk_skyline') {
+        // Towering illuminated glass skyscrapers flanking the Neon Strait!
+        for (let k = 0; k < CITIES_PER_SEG; k++) {
+          const hk = hash2i(segIdx, 260 + k);
+          const side = k === 0 ? -1 : 1;
+          const off = hw + 22 + hk * 24;
+          const ch = 68 + hk * 86;
+          const cw = 15 + hash2i(segIdx, 270 + k) * 14;
+          const cd = 14 + hash2i(segIdx, 280 + k) * 11;
+          const px = mx + side * mrx * off;
+          const pz = mz + side * mrz * off;
+          const tint = hk > 0.5 ? 0x6f98b8 : 0x526b8c;
+          placeBoxMatrix(cityMesh, slot * CITIES_PER_SEG + k, px, ch * 0.44 + 8, pz, mYaw, cw, ch, cd, tint);
+          if (ch > 102) {
+            placeBoxMatrix(roofBeaconMesh, slot * CITIES_PER_SEG + k, px, ch * 0.94 + 10, pz, 0, 1.3, 1.3, 1.3);
+          }
+        }
+        // Sleek curved steel suspension gantries with glowing cyan arch chord & vertical hanger cables
+        if (segIdx % 12 === 4) {
+          const span = hw * 2 + 20;
+          const gy = 40;
+          const archH = 26;
+          placeBoxMatrix(neonGantryChord, slot, mx, gy, mz, mYaw, span, archH, 3.6);
+          placeBoxMatrix(neonGantryGlow, slot, mx, gy - 0.8, mz, mYaw, span, archH, 3.8);
+          placeBoxMatrix(archLegMesh, slot * 2, mx - mrx * (hw + 7), gy * 0.62, mz - mrz * (hw + 7), mYaw, 3.8, gy + 16, 4.4, 0x26384d);
+          placeBoxMatrix(archLegMesh, slot * 2 + 1, mx + mrx * (hw + 7), gy * 0.62, mz + mrz * (hw + 7), mYaw, 3.8, gy + 16, 4.4, 0x26384d);
+          // 4 delicate vertical hanger cables rising cleanly from deck/portal height to arch curve
+          const cableFracs = [-0.28, -0.11, 0.11, 0.28];
+          for (let c = 0; c < 4; c++) {
+            const frac = cableFracs[c];
+            const u = frac * 2;
+            const cOff = frac * span;
+            const cyTop = gy + archH * 0.42 * (1 - u * u);
+            const chLen = Math.max(4, cyTop - (gy - 4));
+            placeBoxMatrix(
+              neonGantryCable,
+              slot * 4 + c,
+              mx + mrx * cOff,
+              gy - 4 + chLen * 0.5,
+              mz + mrz * cOff,
+              mYaw,
+              1.0,
+              chLen,
+              1.0
+            );
           }
         }
       }
+    }
+
+    markPropsDirty();
+  }
+
+  // Update monumental biome transition portal landmarks every s = k * BIOME_LENGTH (k >= 1)
+  function updatePortals(s) {
+    const bLen = WORLD.BIOME_LENGTH || 2050;
+    const minK = Math.max(1, Math.floor((s - VISIBLE_BEHIND) / bLen));
+    const maxK = Math.ceil((s + VISIBLE_AHEAD) / bLen);
+
+    for (let i = 0; i < PORTAL_COUNT; i++) {
+      const k = minK + i;
+      const p = portalGroupList[i];
+      if (k > maxK) {
+        p.group.visible = false;
+        p.portalK = -1;
+        continue;
+      }
+
+      p.group.visible = true;
+      if (p.portalK !== k) {
+        p.portalK = k;
+        const ps = k * bLen;
+        track.sample(ps, _segSample);
+        const targetBiome = BIOMES[k % BIOMES.length];
+        const hw = _segSample.halfWidth;
+        const span = hw * 2 + 22;
+
+        p.group.position.set(_segSample.x, WATER_Y, _segSample.z);
+        p.group.rotation.set(0, _segSample.yaw, 0);
+
+        p.pL.position.set(-(hw + 7.5), 50, 0);
+        p.pR.position.set(hw + 7.5, 50, 0);
+        p.stripL.position.set(-(hw + 3.8), 46, 0);
+        p.stripR.position.set(hw + 3.8, 46, 0);
+        p.capL.position.set(-(hw + 7.5), 108, 0);
+        p.capR.position.set(hw + 7.5, 108, 0);
+
+        // Monumental curved arch span soaring high over water (underside Y >= 46m -> 33m+ clearance!)
+        p.beam.scale.set(span, 44, 9.5);
+        p.beam.position.set(0, 48, 0);
+        p.crest.scale.set(span * 0.98, 44, 9.8);
+        p.crest.position.set(0, 46.8, 0);
+        p.beaconL.position.set(-(hw + 7.5), 118, 0);
+        p.beaconR.position.set(hw + 7.5, 118, 0);
+
+        p.crestMat.color.setHex(targetBiome.accent ? parseInt(targetBiome.accent.replace('#', ''), 16) : targetBiome.sunGlow);
+      }
+    }
+  }
+
+  function updateSegments(s) {
+    const startIdx = Math.floor((s - VISIBLE_BEHIND) / SEG_LEN);
+    for (let i = 0; i < SLOT_COUNT; i++) {
+      const targetIdx = startIdx + i;
+      const slot = ((targetIdx % SLOT_COUNT) + SLOT_COUNT) % SLOT_COUNT;
+      const seg = segments[slot];
+      if (seg.segIdx !== targetIdx) {
+        populateSegment(seg, targetIdx);
+      }
+    }
+    flushPropsDirty();
+  }
+
+  // ---------------------------------------------------------------------------
+  // 9. Public API Implementation
+  // ---------------------------------------------------------------------------
+  function applyBiomeVisuals(biome, animTime) {
+    // Sky Dome uniforms
+    skyBundle.uniforms.uTime.value = animTime;
+    skyBundle.uniforms.uSkyZenith.value.setHex(biome.skyZenith);
+    skyBundle.uniforms.uSkyMid.value.setHex(biome.skyMid);
+    skyBundle.uniforms.uSkyHorizon.value.setHex(biome.skyHorizon);
+    skyBundle.uniforms.uCloudColor.value.setHex(biome.cloudColor);
+    skyBundle.uniforms.uCloudShadow.value.setHex(biome.cloudShadow);
+    skyBundle.uniforms.uSunDir.value.copy(_sunDirVec);
+    skyBundle.uniforms.uSunColor.value.setHex(biome.sunColor);
+    skyBundle.uniforms.uSunGlow.value.setHex(biome.sunGlow);
+    skyBundle.uniforms.uSunDiscSize.value = biome.sunDiscSize;
+    skyBundle.uniforms.uAuroraStrength.value = biome.auroraStrength;
+    skyBundle.uniforms.uStarStrength.value = biome.starStrength;
+
+    // Ocean Water uniforms
+    waterBundle.uniforms.uTime.value = animTime;
+    waterBundle.uniforms.uWaveHeight.value = biome.waveHeight;
+    waterBundle.uniforms.uWaveSpeed.value = biome.waveSpeed;
+    waterBundle.uniforms.uWaterDeep.value.setHex(biome.waterDeep);
+    waterBundle.uniforms.uWaterShallow.value.setHex(biome.waterShallow);
+    waterBundle.uniforms.uWaterHighlight.value.setHex(biome.waterHighlight);
+    waterBundle.uniforms.uWaterFoam.value.setHex(biome.waterFoam);
+    waterBundle.uniforms.uWaterGlint.value.setHex(biome.waterGlint);
+    waterBundle.uniforms.uSkyHorizon.value.setHex(biome.skyHorizon);
+    waterBundle.uniforms.uSkyZenith.value.setHex(biome.skyZenith);
+    waterBundle.uniforms.uSunDir.value.copy(_sunDirVec);
+    waterBundle.uniforms.uSunColor.value.setHex(biome.sunColor);
+    waterBundle.uniforms.uSunGlow.value.setHex(biome.sunGlow);
+    waterBundle.uniforms.uFogColor.value.setHex(biome.fogColor);
+    waterBundle.uniforms.uFogNear.value = biome.fogNear;
+    waterBundle.uniforms.uFogFar.value = biome.fogFar;
+    waterBundle.uniforms.uFresnelPower.value = biome.fresnelPower;
+    waterBundle.uniforms.uWaterRoughness.value = biome.waterRoughness;
+
+    // Wall, foam & waterfall uniforms
+    wallBundle.uniforms.uTime.value = animTime;
+    const isNeon = biome.id === 'dusk_skyline' ? 1.0 : clampNum((biome.emissiveStrength - 0.25) / 0.6, 0.0, 1.0);
+    const isIce = biome.id === 'arctic_glacier' ? 1.0 : clampNum(biome.auroraStrength * 1.1, 0.0, 1.0);
+    waterBundle.uniforms.uDuskCool.value = isNeon;
+    wallBundle.uniforms.uNeonGuide.value = isNeon;
+    wallBundle.uniforms.uIceGlow.value = isIce;
+    shoreFoamBundle.uniforms.uTime.value = animTime;
+    shoreFoamBundle.uniforms.uFoamColor.value.setHex(biome.waterFoam);
+    shoreFoamBundle.uniforms.uFoamBoost.value = biome.id === 'dusk_skyline' ? 0.72 : 1.05;
+    waterfallBundle.uniforms.uTime.value = animTime;
+
+    // Atmospheric scene fog & background
+    if (scene.fog) {
+      scene.fog.color.setHex(biome.fogColor);
+      scene.fog.near = biome.fogNear;
+      scene.fog.far = biome.fogFar;
+    }
+    if (scene.background && scene.background.isColor) {
+      scene.background.setHex(biome.fogColor);
+    }
+
+    // Scene lights
+    hemiLight.color.setHex(biome.hemiSky);
+    hemiLight.groundColor.setHex(biome.hemiGround);
+    hemiLight.intensity = biome.hemiIntensity;
+    sunLight.color.setHex(biome.sunColor);
+    sunLight.intensity = biome.sunIntensity;
+    rimLight.color.setHex(biome.rimColor);
+    rimLight.intensity = biome.rimIntensity;
+
+    // City window glow scales up richly in dusk skyline
+    cityMat.emissiveIntensity = biome.id === 'dusk_skyline' ? 2.1 : 1.15;
+
+    // Speed motes tint & aviation beacon blink
+    moteMat.color.setHex(biome.particleColor);
+    const blink = Math.sin(animTime * 5.2) > 0.35 ? 1.0 : 0.18;
+    beaconMat.color.setRGB(1.0 * blink, 0.18 * blink, 0.12 * blink);
+  }
+
+  function updateSpeedFX(s, speed, animTime) {
+    const speedNorm = clampNum((speed - 140) / 170, 0.25, 1.3);
+    streakMat.opacity = 0.065 + speedNorm * 0.095;
+
+    // Fast peripheral air-speed streaks strictly outside center sightline
+    for (let i = 0; i < STREAK_COUNT; i++) {
+      const st = streakSeeds[i];
+      const rel = ((st.sOff - s * st.speedMul * 1.18) % 280 + 280) % 280;
+      const sampleS = s + rel - 22;
+      track.sample(sampleS, _trackSample);
+      const lat = st.side * Math.max(20, _trackSample.halfWidth - st.distFromEdge);
+      const px = _trackSample.x + _trackSample.rx * lat;
+      const pz = _trackSample.z + _trackSample.rz * lat;
+      _euler.set(0, _trackSample.yaw, 0);
+      _quat.setFromEuler(_euler);
+      _pos.set(px, st.y, pz);
+      _scale.set(0.7 + speedNorm * 0.4, 1.0, st.len * (0.7 + speedNorm * 0.75));
+      _mat4.compose(_pos, _quat, _scale);
+      streakMesh.setMatrixAt(i, _mat4);
+    }
+    streakMesh.instanceMatrix.needsUpdate = true;
+
+    // Atmospheric drifting motes (spray, dust, snow flurries, dusk embers)
+    for (let i = 0; i < MOTE_COUNT; i++) {
+      const m = moteSeeds[i];
+      const rel = ((m.sOff - s * 1.02) % 220 + 220) % 220;
+      const sampleS = s + rel - 18;
+      track.sample(sampleS, _trackSample);
+      const lat = clampNum(m.lat + Math.sin(animTime * 1.6 + m.driftPhase) * 2.2, -(_trackSample.halfWidth - 2), _trackSample.halfWidth - 2);
+      const py = m.y + Math.cos(animTime * 1.9 + m.driftPhase) * 1.4;
+      const px = _trackSample.x + _trackSample.rx * lat;
+      const pz = _trackSample.z + _trackSample.rz * lat;
+      _euler.set(0, _trackSample.yaw, 0);
+      _quat.setFromEuler(_euler);
+      _pos.set(px, Math.max(1.2, py), pz);
+      _scale.set(m.size, m.size, m.size);
+      _mat4.compose(_pos, _quat, _scale);
+      moteMesh.setMatrixAt(i, _mat4);
+    }
+    moteMesh.instanceMatrix.needsUpdate = true;
+  }
+
+  let initialized = false;
+  function update(dt, s, jetWorldPos, lateralOffset, speed, elapsedTime) {
+    const safeS = Math.max(0, s || 0);
+    const t = typeof elapsedTime === 'number' ? elapsedTime : performance.now() * 0.001;
+
+    // Compute smooth biome blend state
+    getBiomeBlendState(safeS, _biomeState);
+    lerpBiome(BIOMES[_biomeState.index], BIOMES[_biomeState.nextIndex], _biomeState.blend, _biomeBlended);
+    _sunDirVec.set(_biomeBlended.sunDir[0], _biomeBlended.sunDir[1], _biomeBlended.sunDir[2]).normalize();
+
+    applyBiomeVisuals(_biomeBlended, t);
+
+    // Anchor sky dome & ocean skirt smoothly to jet
+    track.sample(safeS, _trackSample);
+    const jx = jetWorldPos ? jetWorldPos.x : _trackSample.x;
+    const jz = jetWorldPos ? jetWorldPos.z : _trackSample.z;
+    const jy = jetWorldPos ? jetWorldPos.y : WORLD.ALTITUDE;
+
+    skyMesh.position.set(jx, Math.max(0, jy * 0.35), jz);
+    skirtMesh.position.set(jx, WATER_Y - 1.35, jz);
+
+    // Snap ocean mesh ahead along forward track direction so waves stay anchored in WORLD SPACE!
+    const aheadX = jx + _trackSample.tx * 290;
+    const aheadZ = jz + _trackSample.tz * 290;
+    const snapX = Math.floor(aheadX / OCEAN_SNAP) * OCEAN_SNAP;
+    const snapZ = Math.floor(aheadZ / OCEAN_SNAP) * OCEAN_SNAP;
+    oceanMesh.position.set(snapX, WATER_Y, snapZ);
+    waterBundle.uniforms.uOceanOffset.value.set(snapX, snapZ);
+
+    // Shadow-casting sun light tightly tracks jet position
+    sunLight.position.set(
+      jx + _sunDirVec.x * 165,
+      Math.max(48, jy + _sunDirVec.y * 165),
+      jz + _sunDirVec.z * 165
+    );
+    sunLight.target.position.set(jx + _trackSample.tx * 45, 8, jz + _trackSample.tz * 45);
+    sunLight.target.updateMatrixWorld();
+
+    // Cool/warm sculpted rim light opposite sun direction
+    rimLight.position.set(
+      jx - _sunDirVec.x * 110,
+      54,
+      jz - _sunDirVec.z * 110
+    );
+
+    // Recycle curving canyon segments & transition portals
+    updateSegments(safeS);
+    updatePortals(safeS);
+    updateSpeedFX(safeS, speed || WORLD.BASE_SPEED, t);
+
+    initialized = true;
+  }
+
+  function reset() {
+    for (let i = 0; i < segments.length; i++) {
+      segments[i].segIdx = -999999;
+    }
+    for (let i = 0; i < portalGroupList.length; i++) {
+      portalGroupList[i].portalK = -1;
+      portalGroupList[i].group.visible = false;
+    }
+    initialized = false;
+    update(0, 0, { x: 0, y: WORLD.ALTITUDE, z: 0 }, 0, WORLD.BASE_SPEED, 0);
+  }
+
+  function checkCollision(s, lateralOffset, halfSpan) {
+    const safeS = Math.max(0, s || 0);
+    track.sample(safeS, _collSample);
+    const span = typeof halfSpan === 'number' ? halfSpan : 4.1;
+    if (Math.abs(lateralOffset) + span > _collSample.halfWidth) {
+      const side = lateralOffset >= 0 ? 1 : -1;
+      const hitLat = side * _collSample.halfWidth;
+      const nxRaw = -side * _collSample.rx;
+      const nzRaw = -side * _collSample.rz;
+      const nyRaw = 0.10;
+      const inv = 1 / (Math.hypot(nxRaw, nyRaw, nzRaw) || 1);
+      return {
+        side,
+        x: _collSample.x + _collSample.rx * hitLat,
+        y: WORLD.ALTITUDE,
+        z: _collSample.z + _collSample.rz * hitLat,
+        nx: nxRaw * inv,
+        ny: nyRaw * inv,
+        nz: nzRaw * inv,
+        kind: 'wall'
+      };
     }
     return null;
   }
 
-  // =========================================================================
-  // 9. UPDATE / RESET / DISPOSE
-  // =========================================================================
-  let lastChunkIndex = 0;
-  let internalTime = 0;
-
-  function update(dt, jetZ = 0, jetX = 0, speedFactor = 1, time = null) {
-    const t = time !== null ? time : (internalTime += dt);
-
-    skyUniforms.uTime.value = t;
-    oceanUniforms.uTime.value = t;
-
-    // Follow jet softly with sky & ocean (world-space UVs prevent any sliding)
-    skyMesh.position.set(jetX * 0.12, 0, jetZ);
-    oceanMesh.position.set(jetX * 0.4, W.OCEAN_Y, jetZ - 760);
-
-    // Keep shadow frustum tightly centered ahead of the jet for crisp mobile shadows
-    const targetZ = jetZ - 46;
-    const targetX = jetX * 0.28;
-    sunLight.target.position.set(targetX, 0, targetZ);
-    sunLight.position.set(
-      targetX + sunDir.x * 140,
-      sunDir.y * 140,
-      targetZ + sunDir.z * 140
-    );
-
-    // Subtle pulsing breath on surf foam rings
-    const pulse = 0.38 + 0.08 * Math.sin(t * 2.1);
-    foamMat.opacity = pulse;
-
-    // Update subtle outer wind streaks
-    const windDrift = W.FORWARD_SPEED * speedFactor * dt * 0.45;
-    for (let i = 0; i < windItems.length; i++) {
-      const w = windItems[i];
-      w.z += windDrift * w.speedMul;
-      if (w.z > jetZ + 28) {
-        w.z = jetZ - 190 - Math.random() * 120;
-        w.x = w.side * (22 + Math.random() * 28);
-        w.y = 6 + Math.random() * 22;
-      }
-      w.mesh.position.set(w.x, w.y, w.z);
-    }
-
-    // Recycle & spawn chunks ahead when jet crosses chunk threshold
-    const currentChunk = Math.max(0, Math.floor(Math.max(0, -jetZ) / W.CHUNK_LENGTH));
-    if (currentChunk !== lastChunkIndex || activeChunks.size === 0) {
-      lastChunkIndex = currentChunk;
-      ensureChunksAround(jetZ);
-    }
+  function getWallProximity(s, lateralOffset, halfSpan) {
+    const safeS = Math.max(0, s || 0);
+    track.sample(safeS, _proxSample);
+    const span = typeof halfSpan === 'number' ? halfSpan : 4.1;
+    const gap = _proxSample.halfWidth - (Math.abs(lateralOffset) + span);
+    const warnDist = 14.0;
+    if (gap >= warnDist) return 0;
+    if (gap <= 0) return 1;
+    const t = 1 - gap / warnDist;
+    return t * t * (3 - 2 * t);
   }
 
-  function reset() {
-    for (const chunk of activeChunks.values()) {
-      removeChunk(chunk);
-    }
-    activeChunks.clear();
-    lastChunkIndex = 0;
-    internalTime = 0;
-
-    resetPlanner();
-    ensureChunksAround(0);
-
-    // Re-seed wind streaks around spawn
-    for (let i = 0; i < windItems.length; i++) {
-      const w = windItems[i];
-      w.z = -((i / WIND_COUNT) * 280);
-      w.mesh.position.set(w.x, w.y, w.z);
-    }
-
-    skyMesh.position.set(0, 0, 0);
-    oceanMesh.position.set(0, W.OCEAN_Y, -760);
-    sunLight.target.position.set(0, 0, -46);
-    sunLight.position.set(sunDir.x * 140, sunDir.y * 140, -46 + sunDir.z * 140);
+  function getCurrentBiome(s) {
+    const st = getBiomeBlendState(Math.max(0, s || 0), _biomeState);
+    const b = BIOMES[st.activeIndex];
+    return {
+      index: st.activeIndex,
+      id: b.id,
+      name: b.name,
+      accent: b.accent,
+      blend: st.blend,
+      nextIndex: st.nextIndex,
+      portalProximity: st.portalProximity,
+      biomeProgress: st.biomeProgress
+    };
   }
 
   function getSunDirection() {
-    return sunDir.clone();
+    return _sunDirVec.clone();
   }
 
   function dispose() {
-    for (const chunk of activeChunks.values()) {
-      removeChunk(chunk);
+    scene.remove(rootGroup);
+    for (let i = 0; i < disposables.length; i++) {
+      const item = disposables[i];
+      if (item && typeof item.dispose === 'function') {
+        item.dispose();
+      }
     }
-    activeChunks.clear();
-    scene.remove(worldGroup, skyMesh, oceanMesh, windGroup, hemiLight, sunLight, sunLight.target, fillLight);
+    disposables.length = 0;
+  }
 
-    if (foamRingCanvas) {
-      foamRingCanvas.dispose();
-    }
-    for (let i = 0; i < ownedGeometries.length; i++) {
-      ownedGeometries[i].dispose();
-    }
-    for (let i = 0; i < ownedMaterials.length; i++) {
-      ownedMaterials[i].dispose();
-    }
+  // Build initial world frame immediately so title view renders seamlessly from frame 1
+  if (!initialized) {
+    reset();
   }
 
   return {
     update,
     reset,
     checkCollision,
-    getSafeXAt,
-    getSectionInfo,
+    getWallProximity,
+    getCurrentBiome,
     getSunDirection,
     dispose
   };

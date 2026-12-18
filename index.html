@@ -6,14 +6,14 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#3a86b7" />
+    <meta name="theme-color" content="#1f6ca6" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta
       name="description"
-      content="AERO COAST — High-speed 3D coastal jet flight through sunlit sea cliffs, arches, and bridges."
+      content="AERO COAST — Supersonic WebGPU coastal jet canyon flight across five shifting biomes."
     />
-    <title>AERO COAST — 3D Coastal Jet</title>
+    <title>AERO COAST — Supersonic Canyon Flight</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -24,13 +24,15 @@
   <body>
     <canvas id="game-canvas" aria-label="Aero Coast 3D flight canvas"></canvas>
 
+    <div id="speed-vignette" aria-hidden="true"></div>
+    <div id="scrape-flash" aria-hidden="true"></div>
     <div id="flash-overlay" aria-hidden="true"></div>
 
     <div id="title-screen" class="screen active">
       <div class="title-content">
-        <div class="title-eyebrow">SUNLIT CORRIDOR</div>
+        <div class="title-eyebrow">SUPERSONIC CORRIDOR</div>
         <h1 class="title-heading">AERO COAST</h1>
-        <p class="title-tagline">Thread the cliffs, arches, and sea bridges.</p>
+        <p class="title-tagline">Carve the canyons. Outrun the horizon.</p>
         <button id="btn-play" class="btn-primary" type="button">PLAY</button>
         <div class="title-hints" aria-hidden="true">
           <span>HOLD LEFT / RIGHT</span>
@@ -42,10 +44,16 @@
 
     <div id="hud" class="hud hidden" aria-live="off">
       <div class="hud-top">
-        <div class="distance-pill">
-          <span id="distance-value">0</span>
-          <span class="distance-unit">m</span>
+        <div class="telemetry-bar">
+          <div class="distance-pill">
+            <span id="distance-value">0</span>
+            <span class="distance-unit">m</span>
+          </div>
+          <div class="speed-pill">
+            <span id="speed-value">810 km/h</span>
+          </div>
         </div>
+        <div id="biome-toast" class="biome-toast hidden" aria-hidden="true">AMALFI COAST</div>
       </div>
 
       <div class="controls-bar" role="group" aria-label="Flight steering controls">
@@ -91,6 +99,7 @@
       <div class="gameover-card">
         <div id="new-best-badge" class="best-badge hidden">NEW BEST</div>
         <h2 id="gameover-title" class="gameover-heading">FLIGHT ENDED</h2>
+        <div id="gameover-biome" class="gameover-biome">AMALFI COAST</div>
 
         <div class="stats-grid">
           <div class="stat-item">

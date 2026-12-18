@@ -1,94 +1,75 @@
 export const WORLD = {
+  WATER_Y: 0,
   OCEAN_Y: 0,
-  ALTITUDE: 16,
-  FORWARD_SPEED: 82,
-  CORRIDOR_HALF_WIDTH: 38,
-  JET_MAX_X: 33,
-  CHUNK_LENGTH: 160,
-  VISIBLE_CHUNKS_AHEAD: 7,
-  CHUNKS_BEHIND: 1,
-  MAX_LATERAL_SPEED: 31,
-  FOG_NEAR: 180,
-  FOG_FAR: 920
+  ALTITUDE: 13.0,
+  BASE_SPEED: 225,
+  MAX_SPEED: 305,
+  SPEED_RAMP_DIST: 24000,
+  BIOME_LENGTH: 2050,
+  TRANSITION_LENGTH: 460,
+  BASE_HALF_WIDTH: 36,
+  MIN_HALF_WIDTH: 22,
+  WALL_HEIGHT_BASE: 68,
+  VISIBLE_AHEAD: 920,
+  VISIBLE_BEHIND: 110,
+  SEGMENT_LENGTH: 22,
+  FOG_NEAR: 210,
+  FOG_FAR: 900
 };
 
 export const JET = {
-  WINGSPAN: 9.6,
-  LENGTH: 11.2,
-  HEIGHT: 2.9,
-  MAX_BANK: 0.72,
-  BANK_RESPONSE: 9.0,
-  LATERAL_ACCEL: 95,
-  LATERAL_DRAG: 5.2,
-  YAW_FROM_BANK: 0.14,
-  PITCH_LEVEL: 0.015,
-  ROLL_DEADZONE: 0.02
+  WINGSPAN: 9.8,
+  LENGTH: 11.4,
+  HEIGHT: 2.8,
+  COLLISION_HALF_SPAN: 4.1,
+  MAX_BANK: 0.92,
+  BANK_RESPONSE: 11.5,
+  LATERAL_ACCEL: 155,
+  LATERAL_DRAG: 4.6,
+  MAX_LATERAL_SPEED: 58,
+  CENTRIFUGAL_SCALE: 0.56,
+  YAW_FROM_BANK: 0.16,
+  PITCH_G_LOAD: 0.032,
+  ROLL_DEADZONE: 0.015
 };
 
 export const CAMERA = {
-  OFFSET_Y: 6.2,
-  OFFSET_Z: 18.5,
-  LOOK_AHEAD_Z: -44,
-  LOOK_Y: 14.5,
-  FOLLOW_X_FACTOR: 0.78,
-  FOLLOW_X_SMOOTH: 6.0,
-  BANK_FOLLOW: 0.16,
-  BASE_FOV: 58,
-  TURN_FOV_ADD: 3.5
+  OFFSET_Y: 5.5,
+  OFFSET_Z: 15.8,
+  LOOK_AHEAD_DIST: 95,
+  LOOK_Y: 10.5,
+  BASE_FOV: 66,
+  SPEED_FOV_ADD: 9,
+  TURN_FOV_ADD: 4.5,
+  BANK_FOLLOW: 0.24,
+  HEADING_SMOOTH: 6.5,
+  FOLLOW_LAT_FACTOR: 0.72,
+  FOLLOW_LAT_SMOOTH: 7.5
 };
 
 export const COLORS = {
-  // Bright sunlit coastal sky & atmosphere
-  SKY_ZENITH: 0x1e6bb8,
-  SKY_MID: 0x5ca4dc,
-  SKY_HORIZON: 0xdbeeff,
-  SKY_HAZE: 0xeef5f8,
-  SUN_WARM: 0xfff1cc,
-  SUN_GLOW: 0xffd28a,
-  FOG: 0xcbe3f4,
-
-  // Ocean palette
-  OCEAN_DEEP: 0x0b3d66,
-  OCEAN_MID: 0x14648f,
-  OCEAN_SHALLOW: 0x2a9fb4,
-  OCEAN_FOAM: 0xf0f8fc,
-
-  // Coastal limestone, basalt & cliffs
-  CLIFF_WARM: 0xb99d7a,
-  CLIFF_OCHRE: 0x9e7e5d,
-  CLIFF_SLATE: 0x6f777c,
-  CLIFF_DARK: 0x4b5156,
-  CLIFF_CREVICE: 0x353b40,
-  CLIFF_SAND: 0xdac8a8,
-
-  // Mediterranean / Pacific coastal vegetation
-  FOLIAGE_DARK: 0x355331,
-  FOLIAGE_MID: 0x4d7341,
-  FOLIAGE_BRIGHT: 0x6b8e4e,
-  FOLIAGE_DRY: 0x8d8e5a,
-
-  // Bridges & structures
-  CONCRETE_LIGHT: 0xc8c7c1,
-  CONCRETE_WEATHERED: 0x8f908a,
-  STEEL_DARK: 0x46515a,
-  WARNING_STRIPE: 0xe25a34,
-
-  // Jet livery (high contrast pearl-silver with coral-vermilion accents)
-  JET_PRIMARY: 0xe8edf2,
-  JET_SECONDARY: 0xccd4dc,
-  JET_SPINE: 0x38424d,
-  JET_DARK: 0x1f262d,
-  JET_ACCENT: 0xf05028,
-  JET_ACCENT_DARK: 0xc23818,
-  JET_CANOPY_TINT: 0x8cc8ec,
-  JET_NOZZLE: 0x2d3238,
-  JET_EXHAUST_CORE: 0x9fe7ff,
-  JET_EXHAUST_OUTER: 0xffa654,
+  // Jet livery (high-contrast pearl/white with coral-vermilion interceptor accents)
+  JET_PRIMARY: 0xf1f5f9,
+  JET_SECONDARY: 0xcbd5df,
+  JET_SPINE: 0x2f3944,
+  JET_DARK: 0x1a2027,
+  JET_ACCENT: 0xf24e29,
+  JET_ACCENT_DARK: 0xb93014,
+  JET_CANOPY_TINT: 0x7fd2f2,
+  JET_NOZZLE: 0x2a3036,
+  JET_EXHAUST_CORE: 0xaef0ff,
+  JET_EXHAUST_OUTER: 0xffa245,
   NAV_LEFT: 0xff3b30,
   NAV_RIGHT: 0x34c759,
-  NAV_TAIL: 0xf8fbff
+  NAV_TAIL: 0xf8fbff,
+
+  // Fallback coastal accents
+  WARNING_STRIPE: 0xe85a32,
+  CONCRETE_LIGHT: 0xcbc9c2,
+  CONCRETE_WEATHERED: 0x8d8e88,
+  STEEL_DARK: 0x3d4852
 };
 
 export const STORAGE_KEYS = {
-  BEST_DISTANCE: 'aero_coast_best_distance_m'
+  BEST_DISTANCE: 'aero_coast_v2_best_distance_m'
 };

@@ -5,6 +5,7 @@ export default defineConfig({
   base: './',
   plugins: [viteSingleFile()],
   build: {
+    target: 'esnext',
     outDir: 'dist',
     assetsInlineLimit: 100000000,
     cssCodeSplit: false,
