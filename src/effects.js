@@ -1,14 +1,3 @@
-import {
-  abs,
-  clamp,
-  dot,
-  normalize,
-  normalView,
-  oneMinus,
-  positionViewDirection,
-  pow,
-  uniform
-} from 'three/tsl';
 import { WORLD } from './config.js';
 
 function createFallbackSoftTexture(THREE) {
@@ -32,6 +21,7 @@ function createFallbackSoftTexture(THREE) {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
   const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
 }
@@ -52,6 +42,7 @@ function createFallbackRingTexture(THREE) {
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, size, size);
   const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
 }
@@ -79,6 +70,7 @@ function createFallbackSparkTexture(THREE) {
   ctx.fillStyle = vGrad;
   ctx.fillRect(0, 0, w, h);
   const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   return tex;
 }
@@ -106,29 +98,153 @@ function randRange(min, max) {
   return min + Math.random() * (max - min);
 }
 
+// --- Native WebGL InstancedMesh Billboard & Streak Shaders (4 draw calls total) ---
+
+const BILLBOARD_VERT = /* glsl */ `
+attribute float aAlpha;
+attribute float aRot;
+
+varying vec2 vUv;
+varying vec3 vColor;
+varying float vAlpha;
+
+void main() {
+  vUv = uv;
+  #ifdef USE_INSTANCING_COLOR
+    vColor = instanceColor;
+  #else
+    vColor = vec3(1.0);
+  #endif
+  vAlpha = aAlpha;
+
+  vec3 centerWorld = instanceMatrix[3].xyz;
+  float sx = length(instanceMatrix[0].xyz);
+  float sy = length(instanceMatrix[1].xyz);
+
+  float c = cos(aRot);
+  float s = sin(aRot);
+  vec2 rp = vec2(
+    position.x * c - position.y * s,
+    position.x * s + position.y * c
+  );
+
+  vec3 camRight = vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+  vec3 camUp    = vec3(viewMatrix[0][1], viewMatrix[1][1], viewMatrix[2][1]);
+  vec3 worldPos = centerWorld + camRight * (rp.x * sx) + camUp * (rp.y * sy);
+
+  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+}
+`;
+
+const STREAK_VERT = /* glsl */ `
+attribute float aAlpha;
+attribute vec3 aDir;
+
+varying vec2 vUv;
+varying vec3 vColor;
+varying float vAlpha;
+
+void main() {
+  vUv = uv;
+  #ifdef USE_INSTANCING_COLOR
+    vColor = instanceColor;
+  #else
+    vColor = vec3(1.0);
+  #endif
+  vAlpha = aAlpha;
+
+  vec3 centerWorld = instanceMatrix[3].xyz;
+  float len = length(instanceMatrix[0].xyz);
+  float width = length(instanceMatrix[1].xyz);
+
+  float dirLen = length(aDir);
+  vec3 dir = dirLen > 0.0001 ? aDir / dirLen : vec3(0.0, 0.0, -1.0);
+  vec3 toCam = normalize(cameraPosition - centerWorld);
+  vec3 rawSide = cross(dir, toCam);
+  float rawLen = length(rawSide);
+  vec3 side = rawLen > 0.001
+    ? rawSide / rawLen
+    : vec3(viewMatrix[0][0], viewMatrix[1][0], viewMatrix[2][0]);
+
+  vec3 worldPos = centerWorld + dir * (position.x * len) + side * (position.y * width);
+  gl_Position = projectionMatrix * viewMatrix * vec4(worldPos, 1.0);
+}
+`;
+
+const RING_VERT = /* glsl */ `
+attribute float aAlpha;
+
+varying vec2 vUv;
+varying vec3 vColor;
+varying float vAlpha;
+
+void main() {
+  vUv = uv;
+  #ifdef USE_INSTANCING_COLOR
+    vColor = instanceColor;
+  #else
+    vColor = vec3(1.0);
+  #endif
+  vAlpha = aAlpha;
+
+  vec4 worldPos = modelMatrix * instanceMatrix * vec4(position, 1.0);
+  gl_Position = projectionMatrix * viewMatrix * worldPos;
+}
+`;
+
+const PARTICLE_ADDITIVE_FRAG = /* glsl */ `
+uniform sampler2D uMap;
+
+varying vec2 vUv;
+varying vec3 vColor;
+varying float vAlpha;
+
+void main() {
+  vec4 tex = texture2D(uMap, vUv);
+  float a = tex.a * vAlpha;
+  if (a < 0.004) discard;
+  gl_FragColor = vec4(tex.rgb * vColor, a);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
+const PARTICLE_ALPHA_FRAG = /* glsl */ `
+uniform sampler2D uMap;
+
+varying vec2 vUv;
+varying vec3 vColor;
+varying float vAlpha;
+
+void main() {
+  vec4 tex = texture2D(uMap, vUv);
+  float a = tex.a * vAlpha;
+  if (a < 0.004) discard;
+  gl_FragColor = vec4(tex.rgb * vColor, a);
+  #include <tonemapping_fragment>
+  #include <colorspace_fragment>
+}
+`;
+
 /**
- * WebGPU/TSL-safe effects engine:
- * - High-speed water rooster-tail spray under the jet
- * - Wingtip wall-scrape golden sparks
- * - Multi-stage Hollywood slow-motion crash with real detached jet wreckage,
- *   water skip/bounce splashes, concentric ocean ripple rings, shockwave dome,
- *   fireball-to-smoke billows, 64 ember streaks, and pulsing explosion PointLight.
+ * Ultra-fast native WebGL effects engine using 4 pre-allocated InstancedMesh pools:
+ * - firePool  (80 additive billboards: fireballs, explosion cores, crash flashes)
+ * - smokePool (120 alpha billboards: billowing smoke, missile puffs, ocean spray, splashes)
+ * - sparkPool (80 additive velocity-aligned streaks: wall scrapes, explosion & crash embers)
+ * - ringPool  (12 rings: ocean splash ripples & crash shockwave ring)
+ * Plus detached 3D jet wreckage during slow-mo crash, 1 instanced shard pool (crash only),
+ * and 1 shared transient explosion PointLight (only visible while an explosion is active).
  */
 export function createEffects(THREE, scene, textures, config) {
   const waterY = config?.WORLD?.WATER_Y ?? WORLD.WATER_Y ?? 0;
   const GRAVITY = -36;
 
-  // Choose NodeMaterial variants when running under three/webgpu
-  const SpriteMat = THREE.SpriteNodeMaterial || THREE.SpriteMaterial;
-  const BasicMat = THREE.MeshBasicNodeMaterial || THREE.MeshBasicMaterial;
-  const StdMat = THREE.MeshStandardNodeMaterial || THREE.MeshStandardMaterial;
-
-  const flightGroup = new THREE.Group();
-  flightGroup.name = 'flight_effects';
-  scene.add(flightGroup);
+  const group = new THREE.Group();
+  group.name = 'effects_instanced';
+  scene.add(group);
 
   const crashGroup = new THREE.Group();
-  crashGroup.name = 'crash_effects';
+  crashGroup.name = 'crash_wreckage';
   crashGroup.visible = false;
   scene.add(crashGroup);
 
@@ -136,1243 +252,735 @@ export function createEffects(THREE, scene, textures, config) {
   wreckageGroup.name = 'detached_wreckage';
   crashGroup.add(wreckageGroup);
 
+  // Textures (use provided procedural textures with safe canvas fallbacks)
   const ownsSoftTex = !textures || !textures.softParticle;
+  const ownsSmokeTex = !textures || (!textures.smokeCottonTex && !textures.softParticle);
   const ownsRingTex = !textures || !textures.glowRing;
-  const ownsSparkTex = !textures || !textures.sparkStreak;
+  const ownsSparkTex = !textures || (!textures.sparkStreak && !textures.softParticle);
 
   const softTex = ownsSoftTex ? createFallbackSoftTexture(THREE) : textures.softParticle;
+  const smokeTex = textures?.smokeCottonTex || softTex;
   const ringTex = ownsRingTex ? createFallbackRingTexture(THREE) : textures.glowRing;
-  const sparkTex = ownsSparkTex ? createFallbackSparkTexture(THREE) : textures.sparkStreak;
+  const sparkTex = textures?.sparkStreak || (ownsSparkTex ? createFallbackSparkTexture(THREE) : softTex);
 
   // Pre-allocated color ramp constants (zero GC in loop)
   const colWhiteHot = new THREE.Color(0xfffbe8);
   const colGold = new THREE.Color(0xffd066);
   const colOrange = new THREE.Color(0xff6b1a);
   const colCrimson = new THREE.Color(0xb82210);
+  const colFlashHalo = new THREE.Color(0xff8c28);
+  const colShockWarm = new THREE.Color(0xffd088);
   const colSmokeHot = new THREE.Color(0x3a241d);
   const colSmokeDark = new THREE.Color(0x23262b);
   const colSmokeMid = new THREE.Color(0x5a626b);
+  const colEnemyDark = new THREE.Color(0x28303b);
+  const colEnemyWarm = new THREE.Color(0x6e4230);
+  const colMissileWarm = new THREE.Color(0xfff5db);
+  const colMissileWhite = new THREE.Color(0xffffff);
+  const colMissileCool = new THREE.Color(0xdbeafa);
   const colSprayLight = new THREE.Color(0xf2faff);
   const colSprayTint = new THREE.Color(0xe6f6ff);
+  const colRingWater = new THREE.Color(0xf2fbff);
+  const colSparkWhite = new THREE.Color(0xfff8dc);
+  const colSparkGold = new THREE.Color(0xffc23d);
+  const colSparkOrange = new THREE.Color(0xff6d24);
   const tmpColor = new THREE.Color();
 
-  // Shared vector scratch objects
-  const tmpDir = new THREE.Vector3();
-  const sparkAxis = new THREE.Vector3(0, 0, 1);
+  // Shared scratch math objects
+  const tmpMat = new THREE.Matrix4();
+  const tmpPos = new THREE.Vector3();
+  const tmpScale = new THREE.Vector3();
   const tmpQuat = new THREE.Quaternion();
+  const tmpEuler = new THREE.Euler();
   const tmpRight = new THREE.Vector3();
   const tmpForward = new THREE.Vector3();
+  const identityQuat = new THREE.Quaternion();
+  const horizQuat = new THREE.Quaternion().setFromEuler(new THREE.Euler(-Math.PI * 0.5, 0, 0));
 
-  // =========================================================================
-  // 1. HIGH-SPEED WATER ROOSTER-TAIL SPRAY
-  // =========================================================================
-  const SPRAY_COUNT = 38;
-  const sprayPool = [];
-  let sprayCursor = 0;
-  let sprayAccum = 0;
-
-  for (let i = 0; i < SPRAY_COUNT; i++) {
-    const mat = new SpriteMat({
-      map: softTex,
-      color: 0xeef8ff,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false
-    });
-    const sprite = new THREE.Sprite(mat);
-    sprite.visible = false;
-    flightGroup.add(sprite);
-    sprayPool.push({
-      sprite,
-      mat,
-      active: false,
-      age: 0,
-      life: 0.55,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      startScale: 1.8,
-      endScale: 8.5,
-      baseAlpha: 0.42
-    });
-  }
-
-  function spawnSprayPuff(x, y, z, vx, vy, vz, startScale, endScale, life, alpha) {
-    const p = sprayPool[sprayCursor];
-    sprayCursor = (sprayCursor + 1) % SPRAY_COUNT;
-    p.active = true;
-    p.age = 0;
-    p.life = life;
-    p.vx = vx;
-    p.vy = vy;
-    p.vz = vz;
-    p.startScale = startScale;
-    p.endScale = endScale;
-    p.baseAlpha = alpha;
-    p.sprite.position.set(x, y, z);
-    p.sprite.scale.set(startScale, startScale * 0.72, 1);
-    p.mat.color.copy(colSprayTint);
-    p.mat.opacity = alpha * 0.5;
-    p.sprite.visible = true;
-  }
-
-  // =========================================================================
-  // 2. WALL-SCRAPE GOLDEN SPARKS
-  // =========================================================================
-  const SCRAPE_COUNT = 34;
-  const scrapeGeo = new THREE.BoxGeometry(0.11, 0.11, 1.85);
-  const scrapePool = [];
-  let scrapeCursor = 0;
-  let scrapeAccum = 0;
-
-  for (let i = 0; i < SCRAPE_COUNT; i++) {
-    const mat = new BasicMat({
-      color: 0xffd578,
-      transparent: true,
-      opacity: 0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
-    });
-    const mesh = new THREE.Mesh(scrapeGeo, mat);
+  function makeInstancedPool(geometry, material, maxCount, name, extraAttrs = {}) {
+    const mesh = new THREE.InstancedMesh(geometry, material, maxCount);
+    mesh.name = name;
+    mesh.frustumCulled = false;
+    mesh.count = 0;
     mesh.visible = false;
-    flightGroup.add(mesh);
-    scrapePool.push({
-      mesh,
-      mat,
-      active: false,
-      age: 0,
-      life: 0.28,
-      vx: 0,
-      vy: 0,
-      vz: 0
-    });
-  }
+    mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
 
-  function spawnScrapeSpark(x, y, z, vx, vy, vz, life) {
-    const s = scrapePool[scrapeCursor];
-    scrapeCursor = (scrapeCursor + 1) % SCRAPE_COUNT;
-    s.active = true;
-    s.age = 0;
-    s.life = life;
-    s.vx = vx;
-    s.vy = vy;
-    s.vz = vz;
-    s.mesh.position.set(x, y, z);
-    s.mesh.scale.set(1, 1, randRange(0.7, 1.7));
-    s.mat.color.setHex(Math.random() < 0.35 ? 0xfff4cc : 0xffaa33);
-    s.mat.opacity = 1;
-    s.mesh.visible = true;
+    const alphaArray = new Float32Array(maxCount);
+    const alphaAttr = new THREE.InstancedBufferAttribute(alphaArray, 1);
+    alphaAttr.setUsage(THREE.DynamicDrawUsage);
+    geometry.setAttribute('aAlpha', alphaAttr);
+
+    const colorArray = new Float32Array(maxCount * 3);
+    mesh.instanceColor = new THREE.InstancedBufferAttribute(colorArray, 3);
+    mesh.instanceColor.setUsage(THREE.DynamicDrawUsage);
+
+    const attrs = { alpha: alphaAttr, alphaArray, colorArray };
+    for (const [attrName, itemSize] of Object.entries(extraAttrs)) {
+      const arr = new Float32Array(maxCount * itemSize);
+      const attr = new THREE.InstancedBufferAttribute(arr, itemSize);
+      attr.setUsage(THREE.DynamicDrawUsage);
+      geometry.setAttribute(attrName, attr);
+      attrs[attrName] = attr;
+      attrs[`${attrName}Array`] = arr;
+    }
+
+    group.add(mesh);
+    return { mesh, attrs, maxCount };
   }
 
   // =========================================================================
-  // 3. CRASH: BLINDING FLASH CORE & MACH SHOCKWAVE DOME
+  // 1. FIRE POOL (80 additive billboards)
   // =========================================================================
-  const flashCoreMat = new SpriteMat({
-    map: softTex,
-    color: 0xffffff,
+  const FIRE_COUNT = 80;
+  const fireGeo = new THREE.PlaneGeometry(1, 1);
+  const fireMat = new THREE.ShaderMaterial({
+    uniforms: { uMap: { value: softTex } },
+    vertexShader: BILLBOARD_VERT,
+    fragmentShader: PARTICLE_ADDITIVE_FRAG,
     transparent: true,
-    opacity: 0,
     depthWrite: false,
     blending: THREE.AdditiveBlending
   });
-  const flashCore = new THREE.Sprite(flashCoreMat);
-  flashCore.visible = false;
-  crashGroup.add(flashCore);
-
-  const flashHaloMat = new SpriteMat({
-    map: softTex,
-    color: 0xff8c28,
-    transparent: true,
-    opacity: 0,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending
-  });
-  const flashHalo = new THREE.Sprite(flashHaloMat);
-  flashHalo.visible = false;
-  crashGroup.add(flashHalo);
-
-  const domeGeo = new THREE.SphereGeometry(1, 32, 20);
-  const shockDomeAlphaU = uniform(0);
-  const ndotv = clamp(abs(dot(normalize(normalView), normalize(positionViewDirection))), 0.0, 1.0);
-  const fresnelRim = pow(oneMinus(ndotv), 6.2);
-  const shockDomeMat = new BasicMat({
-    color: 0xffa64d,
-    transparent: true,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.FrontSide
-  });
-  shockDomeMat.opacityNode = fresnelRim.mul(shockDomeAlphaU);
-  const shockDome = new THREE.Mesh(domeGeo, shockDomeMat);
-  shockDome.visible = false;
-  crashGroup.add(shockDome);
-
-  const ringGeo = new THREE.PlaneGeometry(2, 2);
-  const shockAirMat = new BasicMat({
-    map: ringTex,
-    color: 0xffd088,
-    transparent: true,
-    opacity: 0,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.DoubleSide
-  });
-  const shockAirRing = new THREE.Mesh(ringGeo, shockAirMat);
-  shockAirRing.visible = false;
-  crashGroup.add(shockAirRing);
-
-  const shockWaterMat = new BasicMat({
-    map: ringTex,
-    color: 0xe6f6ff,
-    transparent: true,
-    opacity: 0,
-    blending: THREE.AdditiveBlending,
-    depthWrite: false,
-    side: THREE.DoubleSide
-  });
-  const shockWaterRing = new THREE.Mesh(ringGeo, shockWaterMat);
-  shockWaterRing.rotation.x = -Math.PI * 0.5;
-  shockWaterRing.visible = false;
-  crashGroup.add(shockWaterRing);
-
-  // Intense pulsing warm explosion PointLight lighting canyon walls & water
-  const flashLight = new THREE.PointLight(0xff9238, 0, 165, 1.55);
-  flashLight.visible = false;
-  crashGroup.add(flashLight);
-
-  // =========================================================================
-  // 4. CRASH: FIREBALL BILLOWS (36 additive sprites)
-  // =========================================================================
-  const FIRE_COUNT = 36;
-  const firePool = [];
+  const fireInst = makeInstancedPool(fireGeo, fireMat, FIRE_COUNT, 'fx_fire_pool', { aRot: 1 });
+  const fireSlots = Array.from({ length: FIRE_COUNT }, () => ({
+    active: false,
+    isCrash: false,
+    priority: 0, // 0 normal, 1 explosion, 2 flash core/halo
+    kind: 0, // 0 fireball, 1 flashCore, 2 flashHalo
+    age: 0,
+    delay: 0,
+    life: 0.7,
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    startScale: 2,
+    endScale: 12,
+    drag: 2.0,
+    buoyancy: 6.5,
+    rot: 0,
+    rotSpeed: 0,
+    baseAlpha: 1.0
+  }));
   let fireCursor = 0;
 
-  for (let i = 0; i < FIRE_COUNT; i++) {
-    const mat = new SpriteMat({
-      map: softTex,
-      color: 0xffb84d,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending
-    });
-    const sprite = new THREE.Sprite(mat);
-    sprite.visible = false;
-    crashGroup.add(sprite);
-    firePool.push({
-      sprite,
-      mat,
-      active: false,
-      age: 0,
-      life: 0.75,
-      delay: 0,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      startScale: 2,
-      endScale: 12,
-      drag: 2.0,
-      buoyancy: 6.5
-    });
+  function allocFireSlot(priority) {
+    for (let i = 0; i < FIRE_COUNT; i++) {
+      const idx = (fireCursor + i) % FIRE_COUNT;
+      if (!fireSlots[idx].active) {
+        fireCursor = (idx + 1) % FIRE_COUNT;
+        return fireSlots[idx];
+      }
+    }
+    let pick = fireCursor;
+    for (let i = 0; i < FIRE_COUNT; i++) {
+      const idx = (fireCursor + i) % FIRE_COUNT;
+      if (fireSlots[idx].priority <= priority) {
+        pick = idx;
+        break;
+      }
+    }
+    fireCursor = (pick + 1) % FIRE_COUNT;
+    return fireSlots[pick];
   }
 
-  function spawnFirePuff(x, y, z, vx, vy, vz, startScale, endScale, life, delay = 0, drag = 2.1) {
-    const p = firePool[fireCursor];
-    fireCursor = (fireCursor + 1) % FIRE_COUNT;
+  function spawnFireParticle(opts) {
+    const p = allocFireSlot(opts.priority ?? 1);
     p.active = true;
+    p.isCrash = Boolean(opts.isCrash);
+    p.priority = opts.priority ?? 1;
+    p.kind = opts.kind ?? 0;
     p.age = 0;
-    p.delay = delay;
-    p.life = life;
-    p.vx = vx;
-    p.vy = vy;
-    p.vz = vz;
-    p.startScale = startScale;
-    p.endScale = endScale;
-    p.drag = drag;
-    p.buoyancy = randRange(4.8, 10.5);
-    p.sprite.position.set(x, y, z);
-    p.sprite.scale.set(startScale, startScale, 1);
-    p.mat.color.copy(colWhiteHot);
-    p.mat.opacity = 0;
-    p.sprite.visible = delay <= 0;
+    p.delay = opts.delay ?? 0;
+    p.life = opts.life ?? 0.7;
+    p.x = opts.x;
+    p.y = opts.y;
+    p.z = opts.z;
+    p.vx = opts.vx ?? 0;
+    p.vy = opts.vy ?? 0;
+    p.vz = opts.vz ?? 0;
+    p.startScale = opts.startScale ?? 4;
+    p.endScale = opts.endScale ?? 18;
+    p.drag = opts.drag ?? 2.0;
+    p.buoyancy = opts.buoyancy ?? 8;
+    p.rot = opts.rot ?? Math.random() * Math.PI * 2;
+    p.rotSpeed = opts.rotSpeed ?? randRange(-1.2, 1.2);
+    p.baseAlpha = opts.baseAlpha ?? 1.0;
   }
 
   // =========================================================================
-  // 5. CRASH: THICK BILLOWING SMOKE COLUMNS (44 sprites)
+  // 2. SMOKE POOL (120 alpha-blended billboards: smoke, spray, missiles, splashes)
   // =========================================================================
-  const SMOKE_COUNT = 44;
-  const smokePool = [];
+  const SMOKE_COUNT = 120;
+  const smokeGeo = new THREE.PlaneGeometry(1, 1);
+  const smokeMat = new THREE.ShaderMaterial({
+    uniforms: { uMap: { value: smokeTex } },
+    vertexShader: BILLBOARD_VERT,
+    fragmentShader: PARTICLE_ALPHA_FRAG,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.NormalBlending
+  });
+  const smokeInst = makeInstancedPool(smokeGeo, smokeMat, SMOKE_COUNT, 'fx_smoke_pool', { aRot: 1 });
+  // kind: 0 spray, 1 missile, 2 enemySmoke, 3 crashSmoke, 4 splash
+  const smokeSlots = Array.from({ length: SMOKE_COUNT }, () => ({
+    active: false,
+    isCrash: false,
+    priority: 0, // 0 spray, 1 missile, 2 enemy/crash smoke & splash
+    kind: 0,
+    age: 0,
+    delay: 0,
+    life: 0.8,
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    startScale: 2,
+    endScale: 8,
+    aspectX: 1,
+    aspectY: 1,
+    drag: 1.4,
+    buoyancy: 0,
+    gravityScale: 0,
+    baseAlpha: 0.7,
+    hot: false,
+    rot: 0,
+    rotSpeed: 0
+  }));
   let smokeCursor = 0;
 
-  for (let i = 0; i < SMOKE_COUNT; i++) {
-    const mat = new SpriteMat({
-      map: softTex,
-      color: 0x2a2e34,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false
-    });
-    const sprite = new THREE.Sprite(mat);
-    sprite.visible = false;
-    crashGroup.add(sprite);
-    smokePool.push({
-      sprite,
-      mat,
-      active: false,
-      age: 0,
-      life: 2.1,
-      delay: 0,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      startScale: 2.6,
-      endScale: 16,
-      drag: 1.4,
-      buoyancy: 5.5,
-      baseAlpha: 0.72,
-      hot: false
-    });
+  function allocSmokeSlot(priority) {
+    for (let i = 0; i < SMOKE_COUNT; i++) {
+      const idx = (smokeCursor + i) % SMOKE_COUNT;
+      if (!smokeSlots[idx].active) {
+        smokeCursor = (idx + 1) % SMOKE_COUNT;
+        return smokeSlots[idx];
+      }
+    }
+    let pick = smokeCursor;
+    let lowestPrio = smokeSlots[pick].priority;
+    for (let i = 0; i < SMOKE_COUNT; i++) {
+      const idx = (smokeCursor + i) % SMOKE_COUNT;
+      const s = smokeSlots[idx];
+      if (s.priority < lowestPrio) {
+        lowestPrio = s.priority;
+        pick = idx;
+        if (lowestPrio === 0) break;
+      } else if (s.priority === lowestPrio && s.age > smokeSlots[pick].age) {
+        pick = idx;
+      }
+    }
+    if (lowestPrio > priority) return null;
+    smokeCursor = (pick + 1) % SMOKE_COUNT;
+    return smokeSlots[pick];
   }
 
-  function spawnSmokePuff(
-    x,
-    y,
-    z,
-    vx,
-    vy,
-    vz,
-    startScale,
-    endScale,
-    life,
-    delay = 0,
-    alpha = 0.72,
-    hot = false
-  ) {
-    const p = smokePool[smokeCursor];
-    smokeCursor = (smokeCursor + 1) % SMOKE_COUNT;
+  function spawnSmokeParticle(opts) {
+    const p = allocSmokeSlot(opts.priority ?? 1);
+    if (!p) return;
     p.active = true;
+    p.isCrash = Boolean(opts.isCrash);
+    p.priority = opts.priority ?? 1;
+    p.kind = opts.kind ?? 1;
     p.age = 0;
-    p.delay = delay;
-    p.life = life;
-    p.vx = vx;
-    p.vy = vy;
-    p.vz = vz;
-    p.startScale = startScale;
-    p.endScale = endScale;
-    p.drag = randRange(1.0, 1.8);
-    p.buoyancy = randRange(3.5, 8.0);
-    p.baseAlpha = alpha;
-    p.hot = hot;
-    p.sprite.position.set(x, y, z);
-    p.sprite.scale.set(startScale, startScale, 1);
-    p.mat.color.copy(hot ? colSmokeHot : colSmokeDark);
-    p.mat.opacity = 0;
-    p.sprite.visible = delay <= 0;
+    p.delay = opts.delay ?? 0;
+    p.life = opts.life ?? 0.8;
+    p.x = opts.x;
+    p.y = opts.y;
+    p.z = opts.z;
+    p.vx = opts.vx ?? 0;
+    p.vy = opts.vy ?? 0;
+    p.vz = opts.vz ?? 0;
+    p.startScale = opts.startScale ?? 2;
+    p.endScale = opts.endScale ?? 10;
+    p.aspectX = opts.aspectX ?? 1;
+    p.aspectY = opts.aspectY ?? 1;
+    p.drag = opts.drag ?? 1.4;
+    p.buoyancy = opts.buoyancy ?? 0;
+    p.gravityScale = opts.gravityScale ?? 0;
+    p.baseAlpha = opts.baseAlpha ?? 0.72;
+    p.hot = Boolean(opts.hot);
+    p.rot = opts.rot ?? Math.random() * Math.PI * 2;
+    p.rotSpeed = opts.rotSpeed ?? randRange(-0.9, 0.9);
   }
 
   // =========================================================================
-  // 6. CRASH: WATER SPLASH PLUMES (60 sprites) & CONCENTRIC RIPPLE RINGS (10)
+  // 3. SPARK POOL (80 additive camera-facing velocity-aligned streaks)
   // =========================================================================
-  const SPLASH_COUNT = 60;
-  const splashPool = [];
-  let splashCursor = 0;
+  const SPARK_COUNT = 80;
+  const sparkGeo = new THREE.PlaneGeometry(1, 1);
+  const sparkMat = new THREE.ShaderMaterial({
+    uniforms: { uMap: { value: sparkTex } },
+    vertexShader: STREAK_VERT,
+    fragmentShader: PARTICLE_ADDITIVE_FRAG,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide
+  });
+  const sparkInst = makeInstancedPool(sparkGeo, sparkMat, SPARK_COUNT, 'fx_spark_pool', { aDir: 3 });
+  const sparkSlots = Array.from({ length: SPARK_COUNT }, () => ({
+    active: false,
+    isCrash: false,
+    priority: 0,
+    age: 0,
+    life: 0.4,
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    length: 2.5,
+    width: 0.45,
+    gravityScale: 0.65,
+    bounceWater: false,
+    r: 1,
+    g: 0.82,
+    b: 0.35
+  }));
+  let sparkCursor = 0;
 
-  for (let i = 0; i < SPLASH_COUNT; i++) {
-    const mat = new SpriteMat({
-      map: softTex,
-      color: 0xf4fbff,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false
-    });
-    const sprite = new THREE.Sprite(mat);
-    sprite.visible = false;
-    crashGroup.add(sprite);
-    splashPool.push({
-      sprite,
-      mat,
-      active: false,
-      age: 0,
-      life: 1.1,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      startScale: 2.2,
-      endScale: 12,
-      baseAlpha: 0.85,
-      gravityScale: 0.65
-    });
-  }
-
-  const WATER_RING_COUNT = 10;
-  const waterRingPool = [];
-  let waterRingCursor = 0;
-
-  for (let i = 0; i < WATER_RING_COUNT; i++) {
-    const mat = new BasicMat({
-      map: ringTex,
-      color: 0xf2fbff,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      side: THREE.DoubleSide
-    });
-    const mesh = new THREE.Mesh(ringGeo, mat);
-    mesh.rotation.x = -Math.PI * 0.5;
-    mesh.visible = false;
-    crashGroup.add(mesh);
-    waterRingPool.push({
-      mesh,
-      mat,
-      active: false,
-      age: 0,
-      life: 1.5,
-      startScale: 2.5,
-      endScale: 24,
-      baseAlpha: 0.88
-    });
-  }
-
-  function triggerWaterSplash(x, z, scale = 1.0, carryVx = 0, carryVz = 0) {
-    crashGroup.visible = true;
-    const count = Math.min(20, Math.max(8, Math.round(14 * scale)));
-    for (let i = 0; i < count; i++) {
-      const p = splashPool[splashCursor];
-      splashCursor = (splashCursor + 1) % SPLASH_COUNT;
-      const angle = (i / count) * Math.PI * 2 + randRange(-0.22, 0.22);
-      const radialSpeed = randRange(3.5, 13.5) * scale;
-      p.active = true;
-      p.age = 0;
-      p.life = randRange(0.75, 1.45) * Math.max(0.75, Math.min(1.25, scale));
-      p.vx = Math.cos(angle) * radialSpeed + carryVx * 0.25;
-      p.vy = randRange(12, 29) * scale * (i < 4 ? 1.25 : 0.92);
-      p.vz = Math.sin(angle) * radialSpeed + carryVz * 0.25;
-      p.startScale = randRange(2.0, 3.8) * scale;
-      p.endScale = randRange(9.0, 15.5) * scale;
-      p.baseAlpha = randRange(0.68, 0.92);
-      p.gravityScale = randRange(0.55, 0.95);
-      p.sprite.position.set(
-        x + randRange(-1.2, 1.2) * scale,
-        waterY + randRange(0.3, 1.2),
-        z + randRange(-1.2, 1.2) * scale
-      );
-      p.sprite.scale.set(p.startScale, p.startScale * 1.15, 1);
-      p.mat.color.copy(colSprayLight);
-      p.mat.opacity = p.baseAlpha;
-      p.sprite.visible = true;
+  function allocSparkSlot(priority) {
+    for (let i = 0; i < SPARK_COUNT; i++) {
+      const idx = (sparkCursor + i) % SPARK_COUNT;
+      if (!sparkSlots[idx].active) {
+        sparkCursor = (idx + 1) % SPARK_COUNT;
+        return sparkSlots[idx];
+      }
     }
+    let pick = sparkCursor;
+    for (let i = 0; i < SPARK_COUNT; i++) {
+      const idx = (sparkCursor + i) % SPARK_COUNT;
+      if (sparkSlots[idx].priority <= priority) {
+        pick = idx;
+        break;
+      }
+    }
+    sparkCursor = (pick + 1) % SPARK_COUNT;
+    return sparkSlots[pick];
+  }
 
-    // Two concentric ripple rings staggered slightly (lifted cleanly above 3D wave crests)
-    for (let r = 0; r < 2; r++) {
-      const ring = waterRingPool[waterRingCursor];
-      waterRingCursor = (waterRingCursor + 1) % WATER_RING_COUNT;
-      ring.active = true;
-      ring.age = -r * 0.08;
-      ring.life = 1.15 + r * 0.45;
-      ring.startScale = (2.4 + r * 1.5) * scale;
-      ring.endScale = (22 + r * 12) * scale;
-      ring.baseAlpha = r === 0 ? 0.68 : 0.46;
-      ring.mesh.position.set(x, waterY + 0.72 + r * 0.08, z);
-      ring.mesh.scale.setScalar(ring.startScale);
-      ring.mat.opacity = 0;
-      ring.mesh.visible = r === 0;
+  function spawnSparkParticle(opts) {
+    const s = allocSparkSlot(opts.priority ?? 0);
+    s.active = true;
+    s.isCrash = Boolean(opts.isCrash);
+    s.priority = opts.priority ?? 0;
+    s.age = 0;
+    s.life = opts.life ?? 0.4;
+    s.x = opts.x;
+    s.y = opts.y;
+    s.z = opts.z;
+    s.vx = opts.vx;
+    s.vy = opts.vy;
+    s.vz = opts.vz;
+    s.length = opts.length ?? 2.8;
+    s.width = opts.width ?? 0.45;
+    s.gravityScale = opts.gravityScale ?? 0.7;
+    s.bounceWater = Boolean(opts.bounceWater);
+    const col = opts.color ?? colSparkGold;
+    s.r = col.r;
+    s.g = col.g;
+    s.b = col.b;
+  }
+
+  // =========================================================================
+  // 4. RING POOL (12 horizontal ocean ripples & crash shockwave ring)
+  // =========================================================================
+  const RING_COUNT = 12;
+  const ringGeo = new THREE.PlaneGeometry(2, 2);
+  const ringMat = new THREE.ShaderMaterial({
+    uniforms: { uMap: { value: ringTex } },
+    vertexShader: RING_VERT,
+    fragmentShader: PARTICLE_ALPHA_FRAG,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.NormalBlending,
+    side: THREE.DoubleSide
+  });
+  const ringInst = makeInstancedPool(ringGeo, ringMat, RING_COUNT, 'fx_ring_pool');
+  const ringSlots = Array.from({ length: RING_COUNT }, () => ({
+    active: false,
+    isCrash: false,
+    age: 0,
+    life: 1.3,
+    x: 0,
+    y: 0.7,
+    z: 0,
+    startScale: 2.5,
+    endScale: 24,
+    baseAlpha: 0.8,
+    r: 0.95,
+    g: 0.98,
+    b: 1.0,
+    useCustomQuat: false,
+    qx: horizQuat.x,
+    qy: horizQuat.y,
+    qz: horizQuat.z,
+    qw: horizQuat.w
+  }));
+  let ringCursor = 0;
+
+  function spawnRingParticle(opts) {
+    const r = ringSlots[ringCursor];
+    ringCursor = (ringCursor + 1) % RING_COUNT;
+    r.active = true;
+    r.isCrash = Boolean(opts.isCrash);
+    r.age = opts.age ?? 0;
+    r.life = opts.life ?? 1.3;
+    r.x = opts.x;
+    r.y = opts.y;
+    r.z = opts.z;
+    r.startScale = opts.startScale ?? 2.5;
+    r.endScale = opts.endScale ?? 24;
+    r.baseAlpha = opts.baseAlpha ?? 0.78;
+    const col = opts.color ?? colRingWater;
+    r.r = col.r;
+    r.g = col.g;
+    r.b = col.b;
+    if (opts.quat) {
+      r.useCustomQuat = true;
+      r.qx = opts.quat.x;
+      r.qy = opts.quat.y;
+      r.qz = opts.quat.z;
+      r.qw = opts.quat.w;
+    } else {
+      r.useCustomQuat = false;
+      r.qx = horizQuat.x;
+      r.qy = horizQuat.y;
+      r.qz = horizQuat.z;
+      r.qw = horizQuat.w;
     }
   }
 
   // =========================================================================
-  // 7. CRASH: HIGH-VELOCITY SPARK / EMBER STREAKS (64)
+  // 5. SINGLE TRANSIENT EXPLOSION POINT LIGHT (shared for combat & crash!)
   // =========================================================================
-  const SPARK_COUNT = 64;
-  const sparkGeo = new THREE.BoxGeometry(0.15, 0.15, 2.35);
-  const sparkPool = [];
-
-  for (let i = 0; i < SPARK_COUNT; i++) {
-    const mat = new BasicMat({
-      map: sparkTex,
-      color: 0xffd27a,
-      transparent: true,
-      opacity: 0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
-    });
-    const mesh = new THREE.Mesh(sparkGeo, mat);
-    mesh.visible = false;
-    crashGroup.add(mesh);
-    sparkPool.push({
-      mesh,
-      mat,
-      active: false,
-      age: 0,
-      life: 0.75,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      lengthScale: 1
-    });
-  }
+  const flashLight = new THREE.PointLight(0xff9c38, 0, 240, 1.45);
+  flashLight.visible = false;
+  scene.add(flashLight);
+  let flashLightLife = 0;
+  let flashLightDuration = 0.4;
+  let flashLightPeak = 0;
+  let flashLightIsCrash = false;
 
   // =========================================================================
-  // 8. CRASH: FALLBACK METALLIC SHARDS (30) + DETACHED REAL JET PARTS
+  // 6. CRASH ONLY: INSTANCED SHARDS (1 draw call) + REAL DETACHED JET PARTS
   // =========================================================================
-  const DEBRIS_COUNT = 30;
-  const shardGeos = [
-    createShardGeometry(THREE, 1.45, 0.2, 1.9),
-    createShardGeometry(THREE, 0.95, 0.34, 1.2),
-    createShardGeometry(THREE, 2.05, 0.14, 0.72)
+  const DEBRIS_COUNT = 24;
+  const shardGeo = createShardGeometry(THREE, 1.35, 0.22, 1.55);
+  const shardMat = new THREE.MeshStandardMaterial({
+    color: 0xffffff,
+    metalness: 0.68,
+    roughness: 0.34,
+    side: THREE.DoubleSide
+  });
+  const debrisMesh = new THREE.InstancedMesh(shardGeo, shardMat, DEBRIS_COUNT);
+  debrisMesh.name = 'fx_crash_debris';
+  debrisMesh.frustumCulled = false;
+  debrisMesh.count = 0;
+  debrisMesh.visible = false;
+  debrisMesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  const debrisColors = [
+    new THREE.Color(0xe8edf2),
+    new THREE.Color(0x35404d),
+    new THREE.Color(0xf05028)
   ];
-  const shardMats = [
-    new StdMat({ color: 0xe8edf2, metalness: 0.72, roughness: 0.3, side: THREE.DoubleSide }),
-    new StdMat({ color: 0x35404d, metalness: 0.65, roughness: 0.42, side: THREE.DoubleSide }),
-    new StdMat({ color: 0xf05028, metalness: 0.35, roughness: 0.34, side: THREE.DoubleSide })
-  ];
-  const debrisPool = [];
-
   for (let i = 0; i < DEBRIS_COUNT; i++) {
-    const mesh = new THREE.Mesh(
-      shardGeos[i % shardGeos.length],
-      shardMats[i % 5 === 0 ? 2 : i % 3 === 0 ? 1 : 0]
-    );
-    mesh.visible = false;
-    crashGroup.add(mesh);
-    debrisPool.push({
-      mesh,
-      active: false,
-      age: 0,
-      life: 2.8,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      rx: 0,
-      ry: 0,
-      rz: 0,
-      scale: 1,
-      bounced: false
-    });
+    debrisMesh.setColorAt(i, debrisColors[i % 5 === 0 ? 2 : i % 3 === 0 ? 1 : 0]);
   }
+  if (debrisMesh.instanceColor) debrisMesh.instanceColor.needsUpdate = true;
+  crashGroup.add(debrisMesh);
 
-  // Active detached real jet wreckage pieces (nose, wings, tails, engine core)
+  const debrisSlots = Array.from({ length: DEBRIS_COUNT }, () => ({
+    active: false,
+    age: 0,
+    life: 2.8,
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    rx: 0,
+    ry: 0,
+    rz: 0,
+    ax: 0,
+    ay: 0,
+    az: 0,
+    scale: 1,
+    bounced: false
+  }));
+
   const activeWreckage = [];
 
   let crashActive = false;
   let crashElapsed = 0;
-  let shockActive = false;
+  let sprayAccum = 0;
+  let scrapeAccum = 0;
   let impactX = 0;
   let impactY = 12;
   let impactZ = 0;
 
+  // --- Emission helpers ---
   function setAtmosphereTint(hexColor) {
     colSprayTint.set(hexColor).lerp(colSprayLight, 0.58);
   }
 
   function clearWreckage() {
     for (let i = 0; i < activeWreckage.length; i++) {
-      const w = activeWreckage[i];
-      wreckageGroup.remove(w.obj);
+      wreckageGroup.remove(activeWreckage[i].obj);
     }
     activeWreckage.length = 0;
   }
 
-  /**
-   * Update continuous in-flight water rooster-tail spray and wingtip wall-scrape sparks.
-   */
-  function updateFlightEffects(
-    dt,
-    jetWorldPos,
-    trackSample,
-    speedRatio,
-    bankAbs,
-    wallProximity,
-    wallSide,
-    isPlaying
-  ) {
-    // Emit sunlit rooster-tail water spray beneath the low-flying jet
-    if (jetWorldPos && trackSample) {
-      const rate = 22 + speedRatio * 20 + bankAbs * 18;
-      sprayAccum += dt * rate;
-      const altitude = Math.max(2, jetWorldPos.y - waterY);
-      const lowBoost = Math.max(0.55, Math.min(1.45, 16 / altitude));
-
-      tmpRight.set(trackSample.rx, 0, trackSample.rz);
-      tmpForward.set(trackSample.tx, 0, trackSample.tz);
-
-      while (sprayAccum >= 1) {
-        sprayAccum -= 1;
-        const sideSpread = randRange(-2.6, 2.6) + randRange(-2.4, 2.4) * bankAbs;
-        const sx = jetWorldPos.x + tmpRight.x * sideSpread - tmpForward.x * randRange(4.0, 9.0);
-        const sz = jetWorldPos.z + tmpRight.z * sideSpread - tmpForward.z * randRange(4.0, 9.0);
-        const sy = waterY + randRange(0.45, 1.3);
-
-        const outVel = Math.sign(sideSpread || 1) * randRange(4.5, 11.5) * (0.65 + bankAbs * 0.85);
-        const vx = tmpRight.x * outVel - tmpForward.x * randRange(-8, 12);
-        const vz = tmpRight.z * outVel - tmpForward.z * randRange(-8, 12);
-        const vy = randRange(3.2, 8.2) * lowBoost;
-
-        spawnSprayPuff(
-          sx,
-          sy,
-          sz,
-          vx,
-          vy,
-          vz,
-          randRange(1.5, 2.8) * lowBoost,
-          randRange(6.8, 11.5) * lowBoost,
-          randRange(0.38, 0.68),
-          (0.24 + bankAbs * 0.16 + speedRatio * 0.08) * (isPlaying ? 1.0 : 0.78)
-        );
-      }
-
-      // Emit golden shower of sparks when skimming dangerously close to a canyon wall
-      if (isPlaying && wallProximity > 0.72) {
-        const intensity = (wallProximity - 0.72) / 0.28; // 0..1
-        scrapeAccum += dt * (22 + intensity * 64);
-        const side = wallSide || 1;
-        const wingOffset = side * 4.5;
-        while (scrapeAccum >= 1) {
-          scrapeAccum -= 1;
-          const sx = jetWorldPos.x + tmpRight.x * wingOffset + randRange(-0.4, 0.4);
-          const sy = jetWorldPos.y + randRange(-0.8, 0.8);
-          const sz = jetWorldPos.z + tmpRight.z * wingOffset + randRange(-0.4, 0.4);
-          const backSpeed = randRange(48, 95);
-          const inward = -side * randRange(6, 22);
-          spawnScrapeSpark(
-            sx,
-            sy,
-            sz,
-            tmpRight.x * inward - tmpForward.x * backSpeed,
-            randRange(-5, 16),
-            tmpRight.z * inward - tmpForward.z * backSpeed,
-            randRange(0.18, 0.4)
-          );
-        }
-      }
-    }
-
-    // Step active spray puffs
-    for (let i = 0; i < SPRAY_COUNT; i++) {
-      const p = sprayPool[i];
-      if (!p.active) continue;
-      p.age += dt;
-      if (p.age >= p.life) {
-        p.active = false;
-        p.sprite.visible = false;
-        continue;
-      }
-      const t = p.age / p.life;
-      p.vy -= 5.8 * dt;
-      p.vx *= Math.exp(-1.4 * dt);
-      p.vz *= Math.exp(-1.4 * dt);
-      p.sprite.position.x += p.vx * dt;
-      p.sprite.position.y = Math.max(waterY + 0.35, p.sprite.position.y + p.vy * dt);
-      p.sprite.position.z += p.vz * dt;
-      const easeOut = 1 - (1 - t) * (1 - t);
-      const scale = p.startScale + (p.endScale - p.startScale) * easeOut;
-      p.sprite.scale.set(scale * 1.15, scale * 0.72, 1);
-      const fadeIn = Math.min(1, t / 0.14);
-      const fadeOut = Math.pow(1 - t, 1.5);
-      p.mat.opacity = p.baseAlpha * fadeIn * fadeOut;
-    }
-
-    // Step active scrape sparks
-    for (let i = 0; i < SCRAPE_COUNT; i++) {
-      const s = scrapePool[i];
-      if (!s.active) continue;
-      s.age += dt;
-      if (s.age >= s.life) {
-        s.active = false;
-        s.mesh.visible = false;
-        continue;
-      }
-      const t = s.age / s.life;
-      s.vy += GRAVITY * 0.45 * dt;
-      s.mesh.position.x += s.vx * dt;
-      s.mesh.position.y += s.vy * dt;
-      s.mesh.position.z += s.vz * dt;
-      tmpDir.set(s.vx, s.vy, s.vz);
-      if (tmpDir.lengthSq() > 0.001) {
-        tmpDir.normalize();
-        tmpQuat.setFromUnitVectors(sparkAxis, tmpDir);
-        s.mesh.quaternion.copy(tmpQuat);
-      }
-      s.mat.opacity = Math.pow(1 - t, 1.25);
-    }
-
-    // Step combat VFX (thick white missile smoke plumes + enemy explosions)
-    updateCombatEffects(dt);
-  }
-
-  // =========================================================================
-  // 2B. COMBAT VFX: THICK BILLOWY WHITE MISSILE SMOKE + ENEMY EXPLOSIONS
-  // =========================================================================
-  const combatGroup = new THREE.Group();
-  combatGroup.name = 'combat_effects';
-  scene.add(combatGroup);
-
-  const colMissileWarm = new THREE.Color(0xfff5db);
-  const colMissileWhite = new THREE.Color(0xffffff);
-  const colMissileCool = new THREE.Color(0xdbeafa);
-  const colEnemyDark = new THREE.Color(0x28303b);
-  const colEnemyWarm = new THREE.Color(0x6e4230);
-
-  // Soft cotton-cloud alpha texture for crisp thick white missile smoke ribbon
-  const MISSILE_SMOKE_COUNT = 380;
-  const missileSmokePool = [];
-  let missileSmokeCursor = 0;
-
-  for (let i = 0; i < MISSILE_SMOKE_COUNT; i++) {
-    const mat = new SpriteMat({
-      map: softTex,
-      color: 0xffffff,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false
-    });
-    const sprite = new THREE.Sprite(mat);
-    sprite.visible = false;
-    combatGroup.add(sprite);
-    missileSmokePool.push({
-      sprite,
-      mat,
-      active: false,
-      age: 0,
-      life: 0.85,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      startScale: 1.8,
-      endScale: 5.0,
-      baseAlpha: 0.84
-    });
-  }
-
-  /**
-   * Tight sculpted sunlit white cotton puff for curving interpolated missile exhaust trails.
-   * Clamped so high upstream scales never white out the camera.
-   */
-  function spawnMissileSmokePuff(x, y, z, scale = 1.0) {
-    const p = missileSmokePool[missileSmokeCursor];
-    missileSmokeCursor = (missileSmokeCursor + 1) % MISSILE_SMOKE_COUNT;
-    const sc = Math.min(1.5, Math.max(0.4, Number(scale) || 1.0));
-    p.active = true;
-    p.age = 0;
-    p.life = randRange(0.65, 0.95);
-    p.vx = randRange(-0.75, 0.75) * sc;
-    p.vy = randRange(0.55, 1.75) * sc;
-    p.vz = randRange(-0.75, 0.75) * sc;
-    p.startScale = randRange(1.5, 2.1) * sc;
-    p.endScale = randRange(4.0, 6.2) * sc;
-    p.baseAlpha = randRange(0.78, 0.9);
-    p.sprite.position.set(
-      x + randRange(-0.18, 0.18) * sc,
-      y + randRange(-0.16, 0.16) * sc,
-      z + randRange(-0.18, 0.18) * sc
-    );
-    p.sprite.scale.set(p.startScale, p.startScale, 1);
-    p.mat.color.copy(colMissileWarm);
-    p.mat.opacity = p.baseAlpha;
-    p.sprite.visible = true;
-  }
-
-  // Fiery enemy hit/destroy fireballs (additive bright yellow-orange-red)
-  const ENEMY_FIRE_COUNT = 84;
-  const enemyFirePool = [];
-  let enemyFireCursor = 0;
-
-  for (let i = 0; i < ENEMY_FIRE_COUNT; i++) {
-    const mat = new SpriteMat({
-      map: softTex,
-      color: 0xffc04d,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending
-    });
-    const sprite = new THREE.Sprite(mat);
-    sprite.visible = false;
-    combatGroup.add(sprite);
-    enemyFirePool.push({
-      sprite,
-      mat,
-      active: false,
-      age: 0,
-      delay: 0,
-      life: 0.65,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      startScale: 4,
-      endScale: 24,
-      buoyancy: 14,
-      drag: 2.2
-    });
-  }
-
-  // Dark billowing smoke from enemy ship/fighter blasts
-  const ENEMY_SMOKE_COUNT = 72;
-  const enemySmokePool = [];
-  let enemySmokeCursor = 0;
-
-  for (let i = 0; i < ENEMY_SMOKE_COUNT; i++) {
-    const mat = new SpriteMat({
-      map: softTex,
-      color: 0x353c46,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false
-    });
-    const sprite = new THREE.Sprite(mat);
-    sprite.visible = false;
-    combatGroup.add(sprite);
-    enemySmokePool.push({
-      sprite,
-      mat,
-      active: false,
-      age: 0,
-      delay: 0,
-      life: 1.8,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      startScale: 5,
-      endScale: 28,
-      buoyancy: 11,
+  function spawnWaterSpray(x, y, z, vx, vy, vz, startScale = 1.8, endScale = 8.0, life = 0.45, alpha = 0.28) {
+    spawnSmokeParticle({
+      isCrash: false,
+      priority: 0,
+      kind: 0,
+      x,
+      y,
+      z,
+      vx,
+      vy,
+      vz,
+      startScale,
+      endScale,
+      aspectX: 1.18,
+      aspectY: 0.72,
+      life,
       drag: 1.4,
-      baseAlpha: 0.72
+      gravityScale: 0.16,
+      baseAlpha: alpha
     });
   }
 
-  // Radiating bright sparks on ship/fighter hits
-  const ENEMY_SPARK_COUNT = 96;
-  const enemySparkGeo = new THREE.BoxGeometry(0.32, 0.32, 4.6);
-  const enemySparkPool = [];
-  let enemySparkCursor = 0;
-
-  for (let i = 0; i < ENEMY_SPARK_COUNT; i++) {
-    const mat = new BasicMat({
-      map: sparkTex,
-      color: 0xffd266,
-      transparent: true,
-      opacity: 0,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
-    });
-    const mesh = new THREE.Mesh(enemySparkGeo, mat);
-    mesh.visible = false;
-    combatGroup.add(mesh);
-    enemySparkPool.push({
-      mesh,
-      mat,
-      active: false,
-      age: 0,
-      life: 0.55,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      scale: 1
+  function spawnWallSparks(x, y, z, vx, vy, vz, life = 0.28) {
+    spawnSparkParticle({
+      isCrash: false,
+      priority: 0,
+      x,
+      y,
+      z,
+      vx,
+      vy,
+      vz,
+      life,
+      length: randRange(1.8, 3.6),
+      width: 0.42,
+      gravityScale: 0.45,
+      color: Math.random() < 0.35 ? colSparkWhite : colSparkGold
     });
   }
 
-  // Huge white ocean splash plumes when warships explode
-  const ENEMY_SPLASH_COUNT = 64;
-  const enemySplashPool = [];
-  let enemySplashCursor = 0;
-
-  for (let i = 0; i < ENEMY_SPLASH_COUNT; i++) {
-    const mat = new SpriteMat({
-      map: softTex,
-      color: 0xf6fcff,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false
-    });
-    const sprite = new THREE.Sprite(mat);
-    sprite.visible = false;
-    combatGroup.add(sprite);
-    enemySplashPool.push({
-      sprite,
-      mat,
-      active: false,
-      age: 0,
-      life: 1.2,
-      vx: 0,
-      vy: 0,
-      vz: 0,
-      startScale: 6,
-      endScale: 24,
-      baseAlpha: 0.9
+  function spawnMissileSmokePuff(x, y, z, scale = 1.0) {
+    const sc = Math.min(1.45, Math.max(0.4, Number(scale) || 1.0));
+    spawnSmokeParticle({
+      isCrash: false,
+      priority: 1,
+      kind: 1,
+      x: x + randRange(-0.18, 0.18) * sc,
+      y: y + randRange(-0.16, 0.16) * sc,
+      z: z + randRange(-0.18, 0.18) * sc,
+      vx: randRange(-0.7, 0.7) * sc,
+      vy: randRange(0.5, 1.5) * sc,
+      vz: randRange(-0.7, 0.7) * sc,
+      startScale: randRange(1.4, 2.0) * sc,
+      endScale: randRange(3.6, 5.4) * sc,
+      life: randRange(0.44, 0.68),
+      drag: 1.1,
+      baseAlpha: randRange(0.72, 0.86)
     });
   }
 
-  // Expanding ocean blast rings when warships sink
-  const ENEMY_RING_COUNT = 8;
-  const enemyRingPool = [];
-  let enemyRingCursor = 0;
+  function triggerWaterSplash(x, z, scale = 1.0, carryVx = 0, carryVz = 0, isCrash = true) {
+    if (isCrash) crashGroup.visible = true;
+    const count = Math.min(14, Math.max(6, Math.round(10 * scale)));
+    for (let i = 0; i < count; i++) {
+      const angle = (i / count) * Math.PI * 2 + randRange(-0.22, 0.22);
+      const radialSpeed = randRange(4.0, 14.0) * scale;
+      spawnSmokeParticle({
+        isCrash,
+        priority: 2,
+        kind: 4,
+        x: x + randRange(-1.2, 1.2) * scale,
+        y: waterY + randRange(0.4, 1.3),
+        z: z + randRange(-1.2, 1.2) * scale,
+        vx: Math.cos(angle) * radialSpeed + carryVx * 0.25,
+        vy: randRange(13, 30) * scale * (i < 3 ? 1.25 : 0.92),
+        vz: Math.sin(angle) * radialSpeed + carryVz * 0.25,
+        startScale: randRange(2.2, 4.0) * scale,
+        endScale: randRange(9.0, 15.5) * scale,
+        aspectX: 0.95,
+        aspectY: 1.28,
+        life: randRange(0.72, 1.32) * Math.max(0.75, Math.min(1.2, scale)),
+        drag: 1.2,
+        gravityScale: randRange(0.58, 0.92),
+        baseAlpha: randRange(0.68, 0.88)
+      });
+    }
 
-  for (let i = 0; i < ENEMY_RING_COUNT; i++) {
-    const mat = new BasicMat({
-      map: ringTex,
-      color: 0xeefbff,
-      transparent: true,
-      opacity: 0,
-      depthWrite: false,
-      side: THREE.DoubleSide
-    });
-    const mesh = new THREE.Mesh(ringGeo, mat);
-    mesh.rotation.x = -Math.PI * 0.5;
-    mesh.visible = false;
-    combatGroup.add(mesh);
-    enemyRingPool.push({
-      mesh,
-      mat,
-      active: false,
-      age: 0,
-      life: 1.35,
-      startScale: 8,
-      endScale: 78,
-      baseAlpha: 0.85
-    });
+    for (let r = 0; r < 2; r++) {
+      spawnRingParticle({
+        isCrash,
+        age: -r * 0.08,
+        life: 1.15 + r * 0.42,
+        x,
+        y: waterY + 0.72 + r * 0.1,
+        z,
+        startScale: (2.4 + r * 1.6) * scale,
+        endScale: (22 + r * 12) * scale,
+        baseAlpha: r === 0 ? 0.68 : 0.46,
+        color: colRingWater
+      });
+    }
   }
 
-  const enemyFlashLight = new THREE.PointLight(0xffa440, 0, 260, 1.4);
-  enemyFlashLight.visible = false;
-  combatGroup.add(enemyFlashLight);
-  let enemyLightLife = 0;
-  let enemyLightPeak = 0;
-
-  /**
-   * Fiery naval destroyer or enemy fighter hit/destroy explosion.
-   * @param {number} x
-   * @param {number} y
-   * @param {number} z
-   * @param {boolean} isBig True for full ship/fighter kill blast; false for crisp hit burst
-   */
   function spawnEnemyExplosion(x, y, z, isBig = false) {
     const scale = isBig ? (y < 24 ? 1.85 : 1.35) : 0.78;
     const isNearWater = y < 26;
 
-    // Bright dynamic point light flash
-    enemyFlashLight.position.set(x, Math.max(waterY + 4, y + 3), z);
-    enemyLightPeak = isBig ? 95 : 42;
-    enemyLightLife = isBig ? 0.52 : 0.24;
-    enemyFlashLight.intensity = enemyLightPeak;
-    enemyFlashLight.visible = true;
+    // Shared transient PointLight flash (never overrides active crash light)
+    if (!flashLightIsCrash || flashLightLife <= 0) {
+      flashLight.position.set(x, Math.max(waterY + 4, y + 3), z);
+      flashLightPeak = isBig ? 95 : 42;
+      flashLightDuration = isBig ? 0.52 : 0.24;
+      flashLightLife = flashLightDuration;
+      flashLightIsCrash = false;
+      flashLight.color.setHex(0xffa440);
+      flashLight.intensity = flashLightPeak;
+      flashLight.visible = true;
+    }
 
-    // Core white-hot -> molten orange-yellow fireball billows
-    const fireCount = isBig ? 16 : 6;
+    // Core molten orange-yellow-white fireballs
+    const fireCount = isBig ? 12 : 5;
     for (let i = 0; i < fireCount; i++) {
-      const f = enemyFirePool[enemyFireCursor];
-      enemyFireCursor = (enemyFireCursor + 1) % ENEMY_FIRE_COUNT;
       const theta = Math.random() * Math.PI * 2;
       const elev = randRange(-0.2, 1.1);
-      const spd = randRange(8, isBig ? 38 : 22) * scale;
-      f.active = true;
-      f.age = 0;
-      f.delay = i < 3 ? 0 : randRange(0, isBig ? 0.16 : 0.06);
-      f.life = randRange(0.42, isBig ? 0.95 : 0.48);
-      f.vx = Math.cos(theta) * spd;
-      f.vy = Math.sin(elev) * spd * 0.85 + (isBig ? 10 : 4);
-      f.vz = Math.sin(theta) * spd;
-      f.startScale = randRange(5.5, 9.8) * scale;
-      f.endScale = randRange(18, isBig ? 34 : 18) * scale;
-      f.buoyancy = randRange(8, 20);
-      f.drag = randRange(1.8, 2.8);
-      f.sprite.position.set(
-        x + randRange(-2.5, 2.5) * scale,
-        y + randRange(-1.2, 2.2) * scale,
-        z + randRange(-2.5, 2.5) * scale
-      );
-      f.sprite.scale.set(f.startScale, f.startScale, 1);
-      f.mat.color.copy(colWhiteHot);
-      f.mat.opacity = 0;
-      f.sprite.visible = f.delay <= 0;
+      const spd = randRange(8, isBig ? 36 : 20) * scale;
+      spawnFireParticle({
+        isCrash: false,
+        priority: 1,
+        kind: 0,
+        delay: i < 2 ? 0 : randRange(0, isBig ? 0.14 : 0.05),
+        life: randRange(0.42, isBig ? 0.9 : 0.46),
+        x: x + randRange(-2.5, 2.5) * scale,
+        y: y + randRange(-1.2, 2.2) * scale,
+        z: z + randRange(-2.5, 2.5) * scale,
+        vx: Math.cos(theta) * spd,
+        vy: Math.sin(elev) * spd * 0.85 + (isBig ? 10 : 4),
+        vz: Math.sin(theta) * spd,
+        startScale: randRange(5.5, 9.8) * scale,
+        endScale: randRange(18, isBig ? 34 : 18) * scale,
+        buoyancy: randRange(8, 20),
+        drag: randRange(1.8, 2.8)
+      });
     }
 
-    // Thick billowing dark-grey smoke clouds rising behind the fire
-    const smokeCount = isBig ? 14 : 4;
+    // Billowing dark smoke behind fire
+    const smokeCount = isBig ? 10 : 3;
     for (let i = 0; i < smokeCount; i++) {
-      const sm = enemySmokePool[enemySmokeCursor];
-      enemySmokeCursor = (enemySmokeCursor + 1) % ENEMY_SMOKE_COUNT;
       const theta = Math.random() * Math.PI * 2;
       const spd = randRange(4, isBig ? 24 : 12) * scale;
-      sm.active = true;
-      sm.age = 0;
-      sm.delay = randRange(0.02, isBig ? 0.24 : 0.08);
-      sm.life = randRange(1.0, isBig ? 2.4 : 1.15);
-      sm.vx = Math.cos(theta) * spd;
-      sm.vy = randRange(10, isBig ? 28 : 16) * (0.65 + scale * 0.2);
-      sm.vz = Math.sin(theta) * spd;
-      sm.startScale = randRange(5.5, 10.5) * scale;
-      sm.endScale = randRange(20, isBig ? 42 : 20) * scale;
-      sm.buoyancy = randRange(8, 16);
-      sm.drag = randRange(1.1, 1.8);
-      sm.baseAlpha = randRange(0.62, 0.84);
-      sm.sprite.position.set(
-        x + randRange(-3.0, 3.0) * scale,
-        y + randRange(0, 3.5) * scale,
-        z + randRange(-3.0, 3.0) * scale
-      );
-      sm.sprite.scale.set(sm.startScale, sm.startScale, 1);
-      sm.mat.color.copy(i % 2 === 0 ? colEnemyWarm : colEnemyDark);
-      sm.mat.opacity = 0;
-      sm.sprite.visible = false;
+      spawnSmokeParticle({
+        isCrash: false,
+        priority: 2,
+        kind: 2,
+        delay: randRange(0.02, isBig ? 0.22 : 0.08),
+        life: randRange(0.95, isBig ? 2.1 : 1.05),
+        x: x + randRange(-3.0, 3.0) * scale,
+        y: y + randRange(0, 3.5) * scale,
+        z: z + randRange(-3.0, 3.0) * scale,
+        vx: Math.cos(theta) * spd,
+        vy: randRange(10, isBig ? 28 : 16) * (0.65 + scale * 0.2),
+        vz: Math.sin(theta) * spd,
+        startScale: randRange(5.5, 10.5) * scale,
+        endScale: randRange(20, isBig ? 42 : 20) * scale,
+        buoyancy: randRange(8, 16),
+        drag: randRange(1.1, 1.8),
+        baseAlpha: randRange(0.62, 0.84),
+        hot: i % 2 === 0
+      });
     }
 
-    // Sharp radiating golden-orange spark burst streaks
-    const sparkCount = isBig ? 24 : 10;
+    // Radiating gold/amber sparks
+    const sparkCount = isBig ? 18 : 8;
     for (let i = 0; i < sparkCount; i++) {
-      const sp = enemySparkPool[enemySparkCursor];
-      enemySparkCursor = (enemySparkCursor + 1) % ENEMY_SPARK_COUNT;
       const theta = Math.random() * Math.PI * 2;
       const phi = randRange(-0.25, 1.15);
-      const spd = randRange(36, isBig ? 125 : 78) * (0.75 + scale * 0.25);
-      sp.active = true;
-      sp.age = 0;
-      sp.life = randRange(0.28, isBig ? 0.72 : 0.38);
-      sp.vx = Math.cos(theta) * Math.cos(phi) * spd;
-      sp.vy = Math.sin(phi) * spd + (isBig ? 18 : 8);
-      sp.vz = Math.sin(theta) * Math.cos(phi) * spd;
-      sp.scale = randRange(0.85, isBig ? 2.1 : 1.1);
-      sp.mesh.position.set(x, y, z);
-      sp.mesh.scale.set(sp.scale * 0.7, sp.scale * 0.7, sp.scale * 1.4);
-      sp.mat.color.setHex(i % 3 === 0 ? 0xfff7c2 : i % 2 === 0 ? 0xffc23d : 0xff6e1f);
-      sp.mat.opacity = 1;
-      sp.mesh.visible = true;
+      const spd = randRange(36, isBig ? 120 : 75) * (0.75 + scale * 0.25);
+      spawnSparkParticle({
+        isCrash: false,
+        priority: 1,
+        life: randRange(0.28, isBig ? 0.68 : 0.36),
+        x,
+        y,
+        z,
+        vx: Math.cos(theta) * Math.cos(phi) * spd,
+        vy: Math.sin(phi) * spd + (isBig ? 18 : 8),
+        vz: Math.sin(theta) * Math.cos(phi) * spd,
+        length: randRange(3.2, isBig ? 9.5 : 4.8),
+        width: randRange(0.55, isBig ? 1.15 : 0.72),
+        gravityScale: 0.88,
+        color: i % 3 === 0 ? colSparkWhite : i % 2 === 0 ? colSparkGold : colSparkOrange
+      });
     }
 
-    // Huge white ocean splash plumes & concentric sea rings for naval blasts!
+    // Ocean splash plumes & expanding rings for ship blasts
     if (isBig && isNearWater) {
-      const splashCount = 16;
+      const splashCount = 10;
       for (let i = 0; i < splashCount; i++) {
-        const pl = enemySplashPool[enemySplashCursor];
-        enemySplashCursor = (enemySplashCursor + 1) % ENEMY_SPLASH_COUNT;
         const ang = (i / splashCount) * Math.PI * 2 + randRange(-0.18, 0.18);
         const radSpd = randRange(12, 34);
-        pl.active = true;
-        pl.age = 0;
-        pl.life = randRange(0.9, 1.55);
-        pl.vx = Math.cos(ang) * radSpd;
-        pl.vy = randRange(24, 58) * (i % 3 === 0 ? 1.25 : 0.9);
-        pl.vz = Math.sin(ang) * radSpd;
-        pl.startScale = randRange(7, 12);
-        pl.endScale = randRange(22, 38);
-        pl.baseAlpha = randRange(0.75, 0.94);
-        pl.sprite.position.set(
-          x + Math.cos(ang) * randRange(4, 14),
-          waterY + 1.5,
-          z + Math.sin(ang) * randRange(4, 14)
-        );
-        pl.sprite.scale.set(pl.startScale, pl.startScale * 1.35, 1);
-        pl.mat.color.copy(colSprayLight);
-        pl.mat.opacity = pl.baseAlpha;
-        pl.sprite.visible = true;
+        spawnSmokeParticle({
+          isCrash: false,
+          priority: 2,
+          kind: 4,
+          life: randRange(0.85, 1.45),
+          x: x + Math.cos(ang) * randRange(4, 14),
+          y: waterY + 1.5,
+          z: z + Math.sin(ang) * randRange(4, 14),
+          vx: Math.cos(ang) * radSpd,
+          vy: randRange(24, 56) * (i % 3 === 0 ? 1.25 : 0.9),
+          vz: Math.sin(ang) * radSpd,
+          startScale: randRange(7, 12),
+          endScale: randRange(22, 38),
+          aspectX: 0.95,
+          aspectY: 1.32,
+          drag: 1.1,
+          gravityScale: 1.1,
+          baseAlpha: randRange(0.75, 0.92)
+        });
       }
 
       for (let r = 0; r < 2; r++) {
-        const ring = enemyRingPool[enemyRingCursor];
-        enemyRingCursor = (enemyRingCursor + 1) % ENEMY_RING_COUNT;
-        ring.active = true;
-        ring.age = -r * 0.12;
-        ring.life = 1.25 + r * 0.4;
-        ring.startScale = 12 + r * 6;
-        ring.endScale = 76 + r * 30;
-        ring.baseAlpha = r === 0 ? 0.82 : 0.56;
-        ring.mesh.position.set(x, waterY + 1.2 + r * 0.15, z);
-        ring.mesh.scale.setScalar(ring.startScale);
-        ring.mat.opacity = 0;
-        ring.mesh.visible = r === 0;
+        spawnRingParticle({
+          isCrash: false,
+          age: -r * 0.12,
+          life: 1.25 + r * 0.4,
+          x,
+          y: waterY + 1.2 + r * 0.15,
+          z,
+          startScale: 12 + r * 6,
+          endScale: 76 + r * 30,
+          baseAlpha: r === 0 ? 0.82 : 0.56,
+          color: colRingWater
+        });
       }
     }
   }
 
-  function updateCombatEffects(dt) {
-    if (enemyLightLife > 0) {
-      enemyLightLife -= dt;
-      if (enemyLightLife <= 0) {
-        enemyFlashLight.intensity = 0;
-        enemyFlashLight.visible = false;
-      } else {
-        enemyFlashLight.intensity = enemyLightPeak * Math.min(1, enemyLightLife / 0.25);
-      }
-    }
-
-    // Thick white missile smoke puffs
-    for (let i = 0; i < MISSILE_SMOKE_COUNT; i++) {
-      const p = missileSmokePool[i];
-      if (!p.active) continue;
-      p.age += dt;
-      if (p.age >= p.life) {
-        p.active = false;
-        p.sprite.visible = false;
-        continue;
-      }
-      const t = p.age / p.life;
-      p.vx *= Math.exp(-1.1 * dt);
-      p.vz *= Math.exp(-1.1 * dt);
-      p.sprite.position.x += p.vx * dt;
-      p.sprite.position.y += p.vy * dt;
-      p.sprite.position.z += p.vz * dt;
-      const easeOut = 1 - Math.pow(1 - t, 2.1);
-      const s = p.startScale + (p.endScale - p.startScale) * easeOut;
-      p.sprite.scale.set(s, s, 1);
-
-      if (t < 0.14) {
-        p.mat.color.copy(colMissileWarm).lerp(colMissileWhite, t / 0.14);
-      } else {
-        p.mat.color.copy(colMissileWhite).lerp(colMissileCool, Math.min(1, (t - 0.14) * 0.72));
-      }
-      const fadeIn = Math.min(1, t / 0.06);
-      const fadeOut = Math.pow(1 - t, 1.35);
-      p.mat.opacity = p.baseAlpha * fadeIn * fadeOut;
-    }
-
-    // Enemy fireball puffs
-    for (let i = 0; i < ENEMY_FIRE_COUNT; i++) {
-      const f = enemyFirePool[i];
-      if (!f.active) continue;
-      f.age += dt;
-      if (f.age < f.delay) continue;
-      const elapsed = f.age - f.delay;
-      if (elapsed >= f.life) {
-        f.active = false;
-        f.sprite.visible = false;
-        continue;
-      }
-      f.sprite.visible = true;
-      const t = elapsed / f.life;
-      const damp = Math.exp(-f.drag * dt);
-      f.vx *= damp;
-      f.vy = f.vy * damp + f.buoyancy * dt;
-      f.vz *= damp;
-      f.sprite.position.x += f.vx * dt;
-      f.sprite.position.y = Math.max(waterY + 1.0, f.sprite.position.y + f.vy * dt);
-      f.sprite.position.z += f.vz * dt;
-      const easeOut = 1 - Math.pow(1 - t, 2.3);
-      const s = f.startScale + (f.endScale - f.startScale) * easeOut;
-      f.sprite.scale.set(s, s, 1);
-      if (t < 0.18) {
-        tmpColor.copy(colWhiteHot).lerp(colGold, t / 0.18);
-      } else if (t < 0.56) {
-        tmpColor.copy(colGold).lerp(colOrange, (t - 0.18) / 0.38);
-      } else {
-        tmpColor.copy(colOrange).lerp(colCrimson, (t - 0.56) / 0.44);
-      }
-      f.mat.color.copy(tmpColor);
-      f.mat.opacity = (t < 0.1 ? t / 0.1 : Math.pow(1 - (t - 0.1) / 0.9, 1.4)) * 0.96;
-    }
-
-    // Enemy dark smoke billows
-    for (let i = 0; i < ENEMY_SMOKE_COUNT; i++) {
-      const sm = enemySmokePool[i];
-      if (!sm.active) continue;
-      sm.age += dt;
-      if (sm.age < sm.delay) continue;
-      const elapsed = sm.age - sm.delay;
-      if (elapsed >= sm.life) {
-        sm.active = false;
-        sm.sprite.visible = false;
-        continue;
-      }
-      sm.sprite.visible = true;
-      const t = elapsed / sm.life;
-      const damp = Math.exp(-sm.drag * dt);
-      sm.vx *= damp;
-      sm.vy = sm.vy * damp + sm.buoyancy * dt;
-      sm.vz *= damp;
-      sm.sprite.position.x += sm.vx * dt;
-      sm.sprite.position.y = Math.max(waterY + 1.2, sm.sprite.position.y + sm.vy * dt);
-      sm.sprite.position.z += sm.vz * dt;
-      const easeOut = 1 - Math.pow(1 - t, 1.9);
-      const s = sm.startScale + (sm.endScale - sm.startScale) * easeOut;
-      sm.sprite.scale.set(s, s, 1);
-      if (t < 0.25) {
-        sm.mat.color.copy(colEnemyWarm).lerp(colEnemyDark, t / 0.25);
-      } else {
-        sm.mat.color.copy(colEnemyDark).lerp(colSmokeMid, (t - 0.25) * 0.65);
-      }
-      const fadeIn = Math.min(1, t / 0.12);
-      const fadeOut = Math.pow(1 - t, 1.25);
-      sm.mat.opacity = sm.baseAlpha * fadeIn * fadeOut;
-    }
-
-    // Enemy spark bursts
-    for (let i = 0; i < ENEMY_SPARK_COUNT; i++) {
-      const sp = enemySparkPool[i];
-      if (!sp.active) continue;
-      sp.age += dt;
-      if (sp.age >= sp.life) {
-        sp.active = false;
-        sp.mesh.visible = false;
-        continue;
-      }
-      const t = sp.age / sp.life;
-      sp.vy += GRAVITY * 0.9 * dt;
-      sp.mesh.position.x += sp.vx * dt;
-      sp.mesh.position.y += sp.vy * dt;
-      sp.mesh.position.z += sp.vz * dt;
-      tmpDir.set(sp.vx, sp.vy, sp.vz);
-      if (tmpDir.lengthSq() > 0.01) {
-        tmpDir.normalize();
-        tmpQuat.setFromUnitVectors(sparkAxis, tmpDir);
-        sp.mesh.quaternion.copy(tmpQuat);
-      }
-      sp.mat.opacity = Math.pow(1 - t, 1.15);
-    }
-
-    // Naval explosion water splash plumes
-    for (let i = 0; i < ENEMY_SPLASH_COUNT; i++) {
-      const pl = enemySplashPool[i];
-      if (!pl.active) continue;
-      pl.age += dt;
-      if (pl.age >= pl.life) {
-        pl.active = false;
-        pl.sprite.visible = false;
-        continue;
-      }
-      const t = pl.age / pl.life;
-      pl.vy += GRAVITY * 1.15 * dt;
-      pl.vx *= Math.exp(-1.1 * dt);
-      pl.vz *= Math.exp(-1.1 * dt);
-      pl.sprite.position.x += pl.vx * dt;
-      pl.sprite.position.y = Math.max(waterY + 0.8, pl.sprite.position.y + pl.vy * dt);
-      pl.sprite.position.z += pl.vz * dt;
-      const easeOut = 1 - Math.pow(1 - t, 1.9);
-      const s = pl.startScale + (pl.endScale - pl.startScale) * easeOut;
-      pl.sprite.scale.set(s * 0.95, s * 1.32, 1);
-      pl.mat.opacity = pl.baseAlpha * Math.pow(1 - t, 1.35);
-    }
-
-    // Naval explosion sea ripple rings
-    for (let i = 0; i < ENEMY_RING_COUNT; i++) {
-      const r = enemyRingPool[i];
-      if (!r.active) continue;
-      r.age += dt;
-      if (r.age < 0) continue;
-      if (r.age >= r.life) {
-        r.active = false;
-        r.mesh.visible = false;
-        continue;
-      }
-      r.mesh.visible = true;
-      const t = r.age / r.life;
-      const easeOut = 1 - Math.pow(1 - t, 2.2);
-      r.mesh.scale.setScalar(r.startScale + (r.endScale - r.startScale) * easeOut);
-      r.mat.opacity = r.baseAlpha * Math.pow(1 - t, 1.55);
-    }
-  }
-
-  /**
-   * Trigger the overhauled Hollywood slow-mo crash sequence.
-   * @param {{x:number,y:number,z:number}} pos Impact world position
-   * @param {{x:number,y:number,z:number}} vel Aircraft momentum velocity vector
-   * @param {{x:number,y:number,z:number}} hitNormal Canyon wall ricochet normal (pointing into corridor)
-   * @param {Array} wreckageParts Real detached 3D jet parts from jet.detachWreckageParts()
-   */
   function triggerCrash(pos, vel, hitNormal, wreckageParts = []) {
     clearWreckage();
 
     crashGroup.visible = true;
     crashActive = true;
     crashElapsed = 0;
-    shockActive = true;
 
     const x = pos?.x ?? 0;
     const y = pos?.y ?? 13;
@@ -1385,120 +993,163 @@ export function createEffects(THREE, scene, textures, config) {
     const vy = vel?.y ?? 0;
     const vz = vel?.z ?? -140;
 
-    // Normalize ricochet normal cleanly
     const nLen = Math.hypot(hitNormal?.x ?? 0, hitNormal?.y ?? 0, hitNormal?.z ?? 0) || 1;
     const nx = (hitNormal?.x ?? 1) / nLen;
     const ny = (hitNormal?.y ?? 0.15) / nLen;
     const nz = (hitNormal?.z ?? 0) / nLen;
 
-    // Keep explosion momentum visibly dramatic without flying miles out of frame
     const vLen = Math.hypot(vx, vy, vz) || 1;
     const carryScale = Math.min(72, vLen) / vLen;
     const carryVx = vx * carryScale * 0.58 + nx * 16;
     const carryVy = vy * carryScale * 0.25 + 6;
     const carryVz = vz * carryScale * 0.58 + nz * 16;
 
-    // Compact warm flash core (lets blazing orange fireball & wreckage dominate)
-    flashCore.position.set(x + nx * 0.8, y + 0.5, z + nz * 0.8);
-    flashCore.scale.set(3.2, 3.2, 1);
-    flashCoreMat.opacity = 0.72;
-    flashCore.visible = true;
+    // Compact bright flash core & warm amber halo inside firePool
+    spawnFireParticle({
+      isCrash: true,
+      priority: 2,
+      kind: 1,
+      x: x + nx * 0.8,
+      y: y + 0.5,
+      z: z + nz * 0.8,
+      startScale: 3.8,
+      endScale: 14.5,
+      life: 0.14,
+      baseAlpha: 0.82,
+      rotSpeed: 0
+    });
+    spawnFireParticle({
+      isCrash: true,
+      priority: 2,
+      kind: 2,
+      x: x + nx * 0.8,
+      y: y + 0.5,
+      z: z + nz * 0.8,
+      startScale: 11.0,
+      endScale: 36.0,
+      life: 0.34,
+      baseAlpha: 0.94,
+      rotSpeed: 0
+    });
 
-    flashHalo.position.set(x + nx * 0.8, y + 0.5, z + nz * 0.8);
-    flashHalo.scale.set(10.5, 10.5, 1);
-    flashHaloMat.opacity = 0.94;
-    flashHalo.visible = true;
+    // Subtle expanding shockwave ring (tilted perpendicular to impact velocity)
+    const dir = new THREE.Vector3(-carryVx, -carryVy, -carryVz);
+    if (dir.lengthSq() < 0.001) dir.set(0, 0, 1);
+    dir.normalize();
+    const airQuat = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), dir);
+    spawnRingParticle({
+      isCrash: true,
+      life: 0.45,
+      x: x + nx * 1.2,
+      y,
+      z: z + nz * 1.2,
+      startScale: 2.2,
+      endScale: 32,
+      baseAlpha: 0.38,
+      color: colShockWarm,
+      quat: airQuat
+    });
+    spawnRingParticle({
+      isCrash: true,
+      life: 0.72,
+      x,
+      y: waterY + 0.78,
+      z,
+      startScale: 3.5,
+      endScale: 48,
+      baseAlpha: 0.65,
+      color: colRingWater
+    });
 
-    // Very subtle thin amber rim shockwave (zero sharp white ring)
-    shockDome.position.set(x, y, z);
-    shockDome.scale.setScalar(2.0);
-    shockDomeAlphaU.value = 0.12;
-    shockDome.visible = true;
-
-    shockAirRing.position.set(x + nx * 1.2, y, z + nz * 1.2);
-    shockAirRing.lookAt(x - carryVx, y, z - carryVz);
-    shockAirRing.scale.setScalar(2.2);
-    shockAirMat.opacity = 0.28;
-    shockAirRing.visible = true;
-
-    shockWaterRing.position.set(x, waterY + 0.78, z);
-    shockWaterRing.scale.setScalar(3.5);
-    shockWaterMat.opacity = 0.62;
-    shockWaterRing.visible = true;
-
-    // Intense pulsing warm explosion PointLight
+    // Pulsing warm explosion PointLight
     flashLight.position.set(x + nx * 2.5, y + 2.2, z + nz * 2.5);
-    flashLight.intensity = 155;
+    flashLight.color.setHex(0xff9238);
+    flashLightPeak = 155;
+    flashLightDuration = 1.05;
+    flashLightLife = flashLightDuration;
+    flashLightIsCrash = true;
+    flashLight.intensity = flashLightPeak;
     flashLight.visible = true;
 
-    // Initial ocean blast plume underneath the low-altitude impact
-    triggerWaterSplash(x + carryVx * 0.14, z + carryVz * 0.14, 1.35, carryVx * 0.6, carryVz * 0.6);
+    // Initial ocean blast plume underneath low-altitude impact
+    triggerWaterSplash(x + carryVx * 0.14, z + carryVz * 0.14, 1.35, carryVx * 0.6, carryVz * 0.6, true);
 
-    // Stage 2: Rich multi-layered blazing orange-yellow-red fireball billows
-    for (let i = 0; i < 36; i++) {
+    // Rich blazing orange-yellow-red fireball billows
+    for (let i = 0; i < 32; i++) {
       const theta = Math.random() * Math.PI * 2;
       const phi = Math.acos(randRange(-0.75, 0.98));
-      const speed = i < 8 ? randRange(3, 14) : randRange(12, 44);
       const isCore = i < 8;
-      const delay = isCore ? 0 : randRange(0, 0.12);
-      spawnFirePuff(
-        x + randRange(-2.2, 2.2),
-        y + randRange(-1.4, 1.6),
-        z + randRange(-2.2, 2.2),
-        Math.sin(phi) * Math.cos(theta) * speed + nx * randRange(4, 18) + carryVx * 0.45,
-        Math.abs(Math.cos(phi)) * speed * 0.95 + randRange(5, 16),
-        Math.sin(phi) * Math.sin(theta) * speed * 0.85 + nz * randRange(4, 18) + carryVz * 0.45,
-        isCore ? randRange(6.2, 9.8) : randRange(3.4, 6.2),
-        isCore ? randRange(21, 30) : randRange(12.5, 22.0),
-        isCore ? randRange(0.65, 0.96) : randRange(0.58, 1.15),
-        delay,
-        randRange(1.7, 2.9)
-      );
+      const speed = isCore ? randRange(3, 14) : randRange(12, 44);
+      spawnFireParticle({
+        isCrash: true,
+        priority: 2,
+        kind: 0,
+        delay: isCore ? 0 : randRange(0, 0.12),
+        life: isCore ? randRange(0.65, 0.96) : randRange(0.58, 1.15),
+        x: x + randRange(-2.2, 2.2),
+        y: y + randRange(-1.4, 1.6),
+        z: z + randRange(-2.2, 2.2),
+        vx: Math.sin(phi) * Math.cos(theta) * speed + nx * randRange(4, 18) + carryVx * 0.45,
+        vy: Math.abs(Math.cos(phi)) * speed * 0.95 + randRange(5, 16),
+        vz: Math.sin(phi) * Math.sin(theta) * speed * 0.85 + nz * randRange(4, 18) + carryVz * 0.45,
+        startScale: isCore ? randRange(6.2, 9.8) : randRange(3.4, 6.2),
+        endScale: isCore ? randRange(21, 30) : randRange(12.5, 22.0),
+        drag: randRange(1.7, 2.9),
+        buoyancy: randRange(4.8, 10.5)
+      });
     }
 
-    // Stage 3: Thick billowing dark smoke columns
-    for (let i = 0; i < 28; i++) {
+    // Thick billowing dark smoke columns
+    for (let i = 0; i < 26; i++) {
       const theta = Math.random() * Math.PI * 2;
       const phi = Math.acos(randRange(-0.55, 0.98));
       const speed = randRange(7, 28);
-      spawnSmokePuff(
-        x + randRange(-2.4, 2.4),
-        y + randRange(-1.0, 2.0),
-        z + randRange(-2.4, 2.4),
-        Math.sin(phi) * Math.cos(theta) * speed + nx * randRange(3, 14) + carryVx * 0.36,
-        Math.abs(Math.cos(phi)) * speed * 0.95 + randRange(5, 14),
-        Math.sin(phi) * Math.sin(theta) * speed + nz * randRange(3, 14) + carryVz * 0.36,
-        randRange(3.2, 5.2),
-        randRange(13, 24),
-        randRange(1.5, 2.9),
-        randRange(0.04, 0.32),
-        randRange(0.58, 0.85),
-        i % 3 === 0
-      );
+      spawnSmokeParticle({
+        isCrash: true,
+        priority: 2,
+        kind: 3,
+        delay: randRange(0.04, 0.32),
+        life: randRange(1.5, 2.8),
+        x: x + randRange(-2.4, 2.4),
+        y: y + randRange(-1.0, 2.0),
+        z: z + randRange(-2.4, 2.4),
+        vx: Math.sin(phi) * Math.cos(theta) * speed + nx * randRange(3, 14) + carryVx * 0.36,
+        vy: Math.abs(Math.cos(phi)) * speed * 0.95 + randRange(5, 14),
+        vz: Math.sin(phi) * Math.sin(theta) * speed + nz * randRange(3, 14) + carryVz * 0.36,
+        startScale: randRange(3.2, 5.2),
+        endScale: randRange(13, 24),
+        drag: randRange(1.0, 1.8),
+        buoyancy: randRange(3.5, 8.0),
+        baseAlpha: randRange(0.58, 0.85),
+        hot: i % 3 === 0
+      });
     }
 
-    // Stage 4: 64 high-velocity glowing spark/ember streaks
-    for (let i = 0; i < SPARK_COUNT; i++) {
-      const s = sparkPool[i];
+    // High-velocity glowing spark/ember streaks
+    for (let i = 0; i < 56; i++) {
       const theta = Math.random() * Math.PI * 2;
       const elev = randRange(-0.28, 0.92);
       const speed = randRange(28, 86);
       const c = Math.cos(elev);
-      s.active = true;
-      s.age = 0;
-      s.life = randRange(0.38, 1.15);
-      s.vx = Math.cos(theta) * c * speed + nx * randRange(10, 32) + carryVx * 0.4;
-      s.vy = Math.sin(elev) * speed + randRange(6, 20);
-      s.vz = Math.sin(theta) * c * speed + nz * randRange(10, 32) + carryVz * 0.4;
-      s.lengthScale = randRange(0.75, 2.1);
-      s.mesh.position.set(x + randRange(-1.2, 1.2), y + randRange(-0.8, 0.8), z + randRange(-1.2, 1.2));
-      s.mesh.scale.set(1, 1, s.lengthScale);
-      s.mat.color.setHex(i % 4 === 0 ? 0xfff8dc : i % 2 === 0 ? 0xffbb44 : 0xff6d24);
-      s.mat.opacity = 1;
-      s.mesh.visible = true;
+      spawnSparkParticle({
+        isCrash: true,
+        priority: 2,
+        life: randRange(0.38, 1.15),
+        x: x + randRange(-1.2, 1.2),
+        y: y + randRange(-0.8, 0.8),
+        z: z + randRange(-1.2, 1.2),
+        vx: Math.cos(theta) * c * speed + nx * randRange(10, 32) + carryVx * 0.4,
+        vy: Math.sin(elev) * speed + randRange(6, 20),
+        vz: Math.sin(theta) * c * speed + nz * randRange(10, 32) + carryVz * 0.4,
+        length: randRange(2.4, 5.8),
+        width: randRange(0.42, 0.85),
+        gravityScale: 0.72,
+        bounceWater: true,
+        color: i % 4 === 0 ? colSparkWhite : i % 2 === 0 ? colSparkGold : colSparkOrange
+      });
     }
 
-    // Real detached 3D jet wreckage chunks flung along momentum + wall-ricochet vector!
+    // Detached real 3D jet wreckage parts
     if (Array.isArray(wreckageParts)) {
       for (let i = 0; i < wreckageParts.length; i++) {
         const raw = wreckageParts[i];
@@ -1512,7 +1163,6 @@ export function createEffects(THREE, scene, textures, config) {
         if (raw.quaternion && typeof obj.quaternion.copy === 'function') {
           obj.quaternion.copy(raw.quaternion);
         }
-
         wreckageGroup.add(obj);
 
         const spreadAngle =
@@ -1524,22 +1174,17 @@ export function createEffects(THREE, scene, textures, config) {
         const sb = raw.spinBias ?? 1;
 
         const hasVel = raw.vel && Number.isFinite(raw.vel.x);
-        const wVx = hasVel
-          ? raw.vel.x
-          : carryVx * randRange(0.88, 1.32) + nx * randRange(13, 28) + ox * blastSpeed;
-        const wVy = hasVel
-          ? raw.vel.y
-          : carryVy + randRange(11, 26) + oy * blastSpeed * 0.55 + (i === 0 ? 5 : 0);
-        const wVz = hasVel
-          ? raw.vel.z
-          : carryVz * randRange(0.88, 1.32) + nz * randRange(13, 28) + oz * blastSpeed;
-
         activeWreckage.push({
           obj,
-          radius: raw.radius ?? 1.0,
-          vx: wVx,
-          vy: wVy,
-          vz: wVz,
+          vx: hasVel
+            ? raw.vel.x
+            : carryVx * randRange(0.88, 1.32) + nx * randRange(13, 28) + ox * blastSpeed,
+          vy: hasVel
+            ? raw.vel.y
+            : carryVy + randRange(11, 26) + oy * blastSpeed * 0.55 + (i === 0 ? 5 : 0),
+          vz: hasVel
+            ? raw.vel.z
+            : carryVz * randRange(0.88, 1.32) + nz * randRange(13, 28) + oz * blastSpeed,
           rx: (randRange(-8.5, 8.5) + (sb > 0 ? 2.2 : -2.2)) * (0.75 + 0.35 * Math.abs(sb)),
           ry: randRange(-9.5, 9.5),
           rz: (randRange(-9.5, 9.5) + sb * 3.0) * (0.75 + 0.35 * Math.abs(sb)),
@@ -1550,178 +1195,402 @@ export function createEffects(THREE, scene, textures, config) {
       }
     }
 
-    // Fallback metallic shrapnel shards
+    // Metallic instanced shrapnel shards (1 draw call, visible only during crash)
     for (let i = 0; i < DEBRIS_COUNT; i++) {
-      const d = debrisPool[i];
+      const d = debrisSlots[i];
       const theta = Math.random() * Math.PI * 2;
       const speed = randRange(16, 46);
       d.active = true;
       d.age = 0;
       d.life = randRange(2.2, 3.4);
+      d.x = x + randRange(-1.8, 1.8);
+      d.y = y + randRange(-0.8, 0.8);
+      d.z = z + randRange(-1.8, 1.8);
       d.vx = Math.cos(theta) * speed + nx * randRange(8, 22) + carryVx * 0.65;
       d.vy = randRange(8, 30);
       d.vz = Math.sin(theta) * speed + nz * randRange(8, 22) + carryVz * 0.65;
       d.rx = randRange(-14, 14);
       d.ry = randRange(-14, 14);
       d.rz = randRange(-14, 14);
+      d.ax = Math.random() * Math.PI;
+      d.ay = Math.random() * Math.PI;
+      d.az = Math.random() * Math.PI;
       d.scale = randRange(0.5, 1.35);
       d.bounced = false;
-      d.mesh.position.set(x + randRange(-1.8, 1.8), y + randRange(-0.8, 0.8), z + randRange(-1.8, 1.8));
-      d.mesh.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
-      d.mesh.scale.setScalar(d.scale);
-      d.mesh.visible = true;
+    }
+
+    syncPools();
+  }
+
+  // --- Particle simulation steppers ---
+  function stepParticles(dt, filterCrash) {
+    let anyAlive = false;
+
+    // 1. Fire
+    for (let i = 0; i < FIRE_COUNT; i++) {
+      const p = fireSlots[i];
+      if (!p.active || p.isCrash !== filterCrash) continue;
+      p.age += dt;
+      if (p.age < p.delay) {
+        anyAlive = true;
+        continue;
+      }
+      const elapsed = p.age - p.delay;
+      if (elapsed >= p.life) {
+        p.active = false;
+        continue;
+      }
+      anyAlive = true;
+      if (p.kind === 0) {
+        const damp = Math.exp(-p.drag * dt);
+        p.vx *= damp;
+        p.vy = p.vy * damp + p.buoyancy * dt;
+        p.vz *= damp;
+        p.x += p.vx * dt;
+        p.y = Math.max(waterY + 1.0, p.y + p.vy * dt);
+        p.z += p.vz * dt;
+        p.rot += p.rotSpeed * dt;
+      }
+    }
+
+    // 2. Smoke / spray / missiles / splashes
+    for (let i = 0; i < SMOKE_COUNT; i++) {
+      const p = smokeSlots[i];
+      if (!p.active || p.isCrash !== filterCrash) continue;
+      p.age += dt;
+      if (p.age < p.delay) {
+        anyAlive = true;
+        continue;
+      }
+      const elapsed = p.age - p.delay;
+      if (elapsed >= p.life) {
+        p.active = false;
+        continue;
+      }
+      anyAlive = true;
+      const damp = Math.exp(-p.drag * dt);
+      p.vx *= damp;
+      p.vz *= damp;
+      if (p.gravityScale !== 0) {
+        p.vy += GRAVITY * p.gravityScale * dt;
+      } else {
+        p.vy = p.vy * damp + p.buoyancy * dt;
+      }
+      p.x += p.vx * dt;
+      const minY = p.kind === 0 ? waterY + 0.35 : p.kind === 4 ? waterY + 0.3 : waterY + 0.6;
+      p.y = Math.max(minY, p.y + p.vy * dt);
+      p.z += p.vz * dt;
+      p.rot += p.rotSpeed * dt;
+    }
+
+    // 3. Sparks
+    for (let i = 0; i < SPARK_COUNT; i++) {
+      const s = sparkSlots[i];
+      if (!s.active || s.isCrash !== filterCrash) continue;
+      s.age += dt;
+      if (s.age >= s.life) {
+        s.active = false;
+        continue;
+      }
+      anyAlive = true;
+      s.vy += GRAVITY * s.gravityScale * dt;
+      s.x += s.vx * dt;
+      s.y += s.vy * dt;
+      s.z += s.vz * dt;
+      if (s.bounceWater && s.y < waterY + 0.15 && s.vy < 0) {
+        s.y = waterY + 0.18;
+        s.vy = -s.vy * 0.25;
+        s.vx *= 0.65;
+        s.vz *= 0.65;
+      }
+    }
+
+    // 4. Rings
+    for (let i = 0; i < RING_COUNT; i++) {
+      const r = ringSlots[i];
+      if (!r.active || r.isCrash !== filterCrash) continue;
+      r.age += dt;
+      if (r.age >= r.life) {
+        r.active = false;
+        continue;
+      }
+      anyAlive = true;
+    }
+
+    // Shared transient light
+    if (flashLightLife > 0 && flashLightIsCrash === filterCrash) {
+      flashLightLife -= dt;
+      if (flashLightLife <= 0) {
+        flashLightLife = 0;
+        flashLight.intensity = 0;
+        flashLight.visible = false;
+        flashLightIsCrash = false;
+      } else {
+        const t = 1 - flashLightLife / Math.max(0.01, flashLightDuration);
+        if (flashLightIsCrash) {
+          const flicker = 0.85 + 0.15 * Math.sin(crashElapsed * 58) + 0.1 * Math.cos(crashElapsed * 39);
+          flashLight.intensity = flashLightPeak * Math.pow(1 - t, 1.9) * flicker;
+        } else {
+          flashLight.intensity = flashLightPeak * Math.min(1, flashLightLife / 0.25);
+        }
+        anyAlive = true;
+      }
+    }
+
+    return anyAlive;
+  }
+
+  // Pack active slots into GPU InstancedMesh attributes (0 draw calls when empty!)
+  function syncPools() {
+    // --- Fire pool ---
+    {
+      let w = 0;
+      const { alpha, alphaArray, aRot, aRotArray, colorArray } = fireInst.attrs;
+      for (let i = 0; i < FIRE_COUNT; i++) {
+        const p = fireSlots[i];
+        if (!p.active || p.age < p.delay) continue;
+        const t = Math.min(1, (p.age - p.delay) / Math.max(0.001, p.life));
+        let sc;
+        let op;
+        if (p.kind === 1) {
+          sc = p.startScale + (1 - Math.pow(1 - t, 3)) * (p.endScale - p.startScale);
+          op = Math.pow(1 - t, 2.2) * p.baseAlpha;
+          tmpColor.copy(colWhiteHot);
+        } else if (p.kind === 2) {
+          sc = p.startScale + (1 - Math.pow(1 - t, 2.4)) * (p.endScale - p.startScale);
+          op = Math.pow(1 - t, 1.7) * p.baseAlpha;
+          tmpColor.copy(colFlashHalo);
+        } else {
+          const easeOut = 1 - (1 - t) * (1 - t);
+          sc = p.startScale + (p.endScale - p.startScale) * easeOut;
+          if (t < 0.18) tmpColor.copy(colWhiteHot).lerp(colGold, t / 0.18);
+          else if (t < 0.5) tmpColor.copy(colGold).lerp(colOrange, (t - 0.18) / 0.32);
+          else tmpColor.copy(colOrange).lerp(colCrimson, (t - 0.5) / 0.5);
+          op = (t < 0.1 ? t / 0.1 : Math.pow(1 - (t - 0.1) / 0.9, 1.4)) * p.baseAlpha;
+        }
+        tmpPos.set(p.x, p.y, p.z);
+        tmpScale.set(sc, sc, 1);
+        tmpMat.compose(tmpPos, identityQuat, tmpScale);
+        fireInst.mesh.setMatrixAt(w, tmpMat);
+        colorArray[w * 3] = tmpColor.r;
+        colorArray[w * 3 + 1] = tmpColor.g;
+        colorArray[w * 3 + 2] = tmpColor.b;
+        alphaArray[w] = op;
+        aRotArray[w] = p.rot;
+        w++;
+      }
+      fireInst.mesh.count = w;
+      fireInst.mesh.visible = w > 0;
+      if (w > 0) {
+        fireInst.mesh.instanceMatrix.needsUpdate = true;
+        fireInst.mesh.instanceColor.needsUpdate = true;
+        alpha.needsUpdate = true;
+        aRot.needsUpdate = true;
+      }
+    }
+
+    // --- Smoke pool ---
+    {
+      let w = 0;
+      const { alpha, alphaArray, aRot, aRotArray, colorArray } = smokeInst.attrs;
+      for (let i = 0; i < SMOKE_COUNT; i++) {
+        const p = smokeSlots[i];
+        if (!p.active || p.age < p.delay) continue;
+        const t = Math.min(1, (p.age - p.delay) / Math.max(0.001, p.life));
+        let sc;
+        let op;
+        if (p.kind === 0) {
+          // Ocean rooster-tail spray
+          const easeOut = 1 - (1 - t) * (1 - t);
+          sc = p.startScale + (p.endScale - p.startScale) * easeOut;
+          tmpColor.copy(colSprayTint);
+          op = p.baseAlpha * Math.min(1, t / 0.14) * Math.pow(1 - t, 1.5);
+        } else if (p.kind === 1) {
+          // Missile smoke ribbon puff
+          const easeOut = 1 - Math.pow(1 - t, 2.1);
+          sc = p.startScale + (p.endScale - p.startScale) * easeOut;
+          if (t < 0.14) tmpColor.copy(colMissileWarm).lerp(colMissileWhite, t / 0.14);
+          else tmpColor.copy(colMissileWhite).lerp(colMissileCool, Math.min(1, (t - 0.14) * 0.72));
+          op = p.baseAlpha * Math.min(1, t / 0.06) * Math.pow(1 - t, 1.35);
+        } else if (p.kind === 2) {
+          // Enemy explosion dark billowing smoke
+          const easeOut = 1 - Math.pow(1 - t, 1.9);
+          sc = p.startScale + (p.endScale - p.startScale) * easeOut;
+          if (t < 0.25) tmpColor.copy(colEnemyWarm).lerp(colEnemyDark, t / 0.25);
+          else tmpColor.copy(colEnemyDark).lerp(colSmokeMid, (t - 0.25) * 0.65);
+          op = p.baseAlpha * Math.min(1, t / 0.12) * Math.pow(1 - t, 1.25);
+        } else if (p.kind === 3) {
+          // Crash dark billowing smoke
+          const easeOut = 1 - Math.pow(1 - t, 2.2);
+          sc = p.startScale + (p.endScale - p.startScale) * easeOut;
+          if (p.hot && t < 0.32) tmpColor.copy(colOrange).lerp(colSmokeHot, t / 0.32);
+          else tmpColor.copy(colSmokeDark).lerp(colSmokeMid, t * 0.82);
+          op = p.baseAlpha * Math.min(1, t / 0.12) * Math.pow(1 - t, 1.35);
+        } else {
+          // Water splash plume
+          const easeOut = 1 - Math.pow(1 - t, 1.95);
+          sc = p.startScale + (p.endScale - p.startScale) * easeOut;
+          tmpColor.copy(colSprayLight);
+          op = p.baseAlpha * Math.pow(1 - t, 1.35);
+        }
+        tmpPos.set(p.x, p.y, p.z);
+        tmpScale.set(sc * p.aspectX, sc * p.aspectY, 1);
+        tmpMat.compose(tmpPos, identityQuat, tmpScale);
+        smokeInst.mesh.setMatrixAt(w, tmpMat);
+        colorArray[w * 3] = tmpColor.r;
+        colorArray[w * 3 + 1] = tmpColor.g;
+        colorArray[w * 3 + 2] = tmpColor.b;
+        alphaArray[w] = op;
+        aRotArray[w] = p.rot;
+        w++;
+      }
+      smokeInst.mesh.count = w;
+      smokeInst.mesh.visible = w > 0;
+      if (w > 0) {
+        smokeInst.mesh.instanceMatrix.needsUpdate = true;
+        smokeInst.mesh.instanceColor.needsUpdate = true;
+        alpha.needsUpdate = true;
+        aRot.needsUpdate = true;
+      }
+    }
+
+    // --- Spark pool ---
+    {
+      let w = 0;
+      const { alpha, alphaArray, aDir, aDirArray, colorArray } = sparkInst.attrs;
+      for (let i = 0; i < SPARK_COUNT; i++) {
+        const s = sparkSlots[i];
+        if (!s.active) continue;
+        const t = Math.min(1, s.age / Math.max(0.001, s.life));
+        tmpPos.set(s.x, s.y, s.z);
+        tmpScale.set(s.length, s.width, 1);
+        tmpMat.compose(tmpPos, identityQuat, tmpScale);
+        sparkInst.mesh.setMatrixAt(w, tmpMat);
+        aDirArray[w * 3] = s.vx;
+        aDirArray[w * 3 + 1] = s.vy;
+        aDirArray[w * 3 + 2] = s.vz;
+        colorArray[w * 3] = s.r;
+        colorArray[w * 3 + 1] = s.g;
+        colorArray[w * 3 + 2] = s.b;
+        alphaArray[w] = Math.pow(1 - t, 1.2);
+        w++;
+      }
+      sparkInst.mesh.count = w;
+      sparkInst.mesh.visible = w > 0;
+      if (w > 0) {
+        sparkInst.mesh.instanceMatrix.needsUpdate = true;
+        sparkInst.mesh.instanceColor.needsUpdate = true;
+        alpha.needsUpdate = true;
+        aDir.needsUpdate = true;
+      }
+    }
+
+    // --- Ring pool ---
+    {
+      let w = 0;
+      const { alpha, alphaArray, colorArray } = ringInst.attrs;
+      for (let i = 0; i < RING_COUNT; i++) {
+        const r = ringSlots[i];
+        if (!r.active || r.age < 0) continue;
+        const t = Math.min(1, r.age / Math.max(0.001, r.life));
+        const easeOut = 1 - Math.pow(1 - t, 2.2);
+        const sc = r.startScale + (r.endScale - r.startScale) * easeOut;
+        tmpPos.set(r.x, r.y, r.z);
+        tmpQuat.set(r.qx, r.qy, r.qz, r.qw);
+        tmpScale.set(sc, sc, 1);
+        tmpMat.compose(tmpPos, tmpQuat, tmpScale);
+        ringInst.mesh.setMatrixAt(w, tmpMat);
+        colorArray[w * 3] = r.r;
+        colorArray[w * 3 + 1] = r.g;
+        colorArray[w * 3 + 2] = r.b;
+        alphaArray[w] = r.baseAlpha * Math.pow(1 - t, 1.55);
+        w++;
+      }
+      ringInst.mesh.count = w;
+      ringInst.mesh.visible = w > 0;
+      if (w > 0) {
+        ringInst.mesh.instanceMatrix.needsUpdate = true;
+        ringInst.mesh.instanceColor.needsUpdate = true;
+        alpha.needsUpdate = true;
+      }
     }
   }
 
-  /**
-   * Advance crash animation by simulation dt (already scaled by slow-mo timeScale!).
-   */
+  function updateFlightEffects(
+    dt,
+    jetWorldPos,
+    trackSample,
+    speedRatio,
+    bankAbs,
+    wallProximity,
+    wallSide,
+    isPlaying
+  ) {
+    // Low-altitude ocean rooster-tail spray & wingtip wall-scrape sparks
+    if (jetWorldPos && trackSample) {
+      const rate = 15 + speedRatio * 14 + bankAbs * 12;
+      sprayAccum += dt * rate;
+      const altitude = Math.max(2, jetWorldPos.y - waterY);
+      const lowBoost = Math.max(0.55, Math.min(1.4, 16 / altitude));
+
+      tmpRight.set(trackSample.rx, 0, trackSample.rz);
+      tmpForward.set(trackSample.tx, 0, trackSample.tz);
+
+      while (sprayAccum >= 1) {
+        sprayAccum -= 1;
+        const sideSpread = randRange(-2.6, 2.6) + randRange(-2.4, 2.4) * bankAbs;
+        const sx = jetWorldPos.x + tmpRight.x * sideSpread - tmpForward.x * randRange(4.0, 9.0);
+        const sz = jetWorldPos.z + tmpRight.z * sideSpread - tmpForward.z * randRange(4.0, 9.0);
+        const sy = waterY + randRange(0.45, 1.3);
+
+        const outVel = Math.sign(sideSpread || 1) * randRange(4.5, 11.5) * (0.65 + bankAbs * 0.85);
+        spawnWaterSpray(
+          sx,
+          sy,
+          sz,
+          tmpRight.x * outVel - tmpForward.x * randRange(-8, 12),
+          randRange(3.2, 8.2) * lowBoost,
+          tmpRight.z * outVel - tmpForward.z * randRange(-8, 12),
+          randRange(1.5, 2.8) * lowBoost,
+          randRange(6.5, 10.8) * lowBoost,
+          randRange(0.32, 0.54),
+          (0.22 + bankAbs * 0.14 + speedRatio * 0.08) * (isPlaying ? 1.0 : 0.72)
+        );
+      }
+
+      if (isPlaying && wallProximity > 0.72) {
+        const intensity = (wallProximity - 0.72) / 0.28;
+        scrapeAccum += dt * (20 + intensity * 56);
+        const side = wallSide || 1;
+        const wingOffset = side * 4.5;
+        while (scrapeAccum >= 1) {
+          scrapeAccum -= 1;
+          const backSpeed = randRange(48, 95);
+          const inward = -side * randRange(6, 22);
+          spawnWallSparks(
+            jetWorldPos.x + tmpRight.x * wingOffset + randRange(-0.4, 0.4),
+            jetWorldPos.y + randRange(-0.8, 0.8),
+            jetWorldPos.z + tmpRight.z * wingOffset + randRange(-0.4, 0.4),
+            tmpRight.x * inward - tmpForward.x * backSpeed,
+            randRange(-5, 16),
+            tmpRight.z * inward - tmpForward.z * backSpeed,
+            randRange(0.18, 0.38)
+          );
+        }
+      }
+    }
+
+    stepParticles(dt, false);
+    syncPools();
+  }
+
   function updateCrash(simDt) {
     if (!crashActive) return;
-
     crashElapsed += simDt;
-    let anyAlive = false;
 
-    // Flash core & halo (compact punch so blazing orange fireball & wreckage dominate)
-    if (flashCore.visible) {
-      const t = Math.min(1, crashElapsed / 0.12);
-      const s = 3.2 + (1 - Math.pow(1 - t, 3)) * 10;
-      flashCore.scale.set(s, s, 1);
-      flashCoreMat.opacity = Math.pow(1 - t, 2.2) * 0.72;
-      if (t >= 1) flashCore.visible = false;
-      else anyAlive = true;
-    }
+    let anyAlive = stepParticles(simDt, true);
 
-    if (flashHalo.visible) {
-      const t = Math.min(1, crashElapsed / 0.32);
-      const s = 10.5 + (1 - Math.pow(1 - t, 2.4)) * 24;
-      flashHalo.scale.set(s, s, 1);
-      flashHaloMat.opacity = Math.pow(1 - t, 1.7) * 0.94;
-      if (t >= 1) flashHalo.visible = false;
-      else anyAlive = true;
-    }
-
-    // Pulsing explosion light illuminating islands & water
-    if (flashLight.visible) {
-      const t = Math.min(1, crashElapsed / 1.05);
-      const flicker = 0.85 + 0.15 * Math.sin(crashElapsed * 58) + 0.1 * Math.cos(crashElapsed * 39);
-      flashLight.intensity = 155 * Math.pow(1 - t, 1.9) * flicker;
-      if (t >= 1) {
-        flashLight.intensity = 0;
-        flashLight.visible = false;
-      } else {
-        anyAlive = true;
-      }
-    }
-
-    // Subtle thin amber rim shockwave shell & rings
-    if (shockActive) {
-      const td = Math.min(1, crashElapsed / 0.3);
-      const easeD = 1 - Math.pow(1 - td, 3);
-      shockDome.scale.setScalar(2.0 + easeD * 28);
-      shockDomeAlphaU.value = Math.pow(1 - td, 1.8) * 0.12;
-      if (td >= 1) {
-        shockDomeAlphaU.value = 0;
-        shockDome.visible = false;
-      }
-
-      const ta = Math.min(1, crashElapsed / 0.42);
-      shockAirRing.scale.setScalar(2.2 + (1 - Math.pow(1 - ta, 3)) * 30);
-      shockAirMat.opacity = Math.pow(1 - ta, 1.55) * 0.28;
-      if (ta >= 1) shockAirRing.visible = false;
-
-      const tw = Math.min(1, crashElapsed / 0.72);
-      shockWaterRing.scale.setScalar(3.5 + (1 - Math.pow(1 - tw, 2.2)) * 46);
-      shockWaterMat.opacity = Math.pow(1 - tw, 1.5) * 0.62;
-      if (tw >= 1) shockWaterRing.visible = false;
-
-      if (tw >= 1) shockActive = false;
-      else anyAlive = true;
-    }
-
-    // Fireball billows
-    for (let i = 0; i < FIRE_COUNT; i++) {
-      const p = firePool[i];
-      if (!p.active) continue;
-      p.age += simDt;
-      if (p.age < p.delay) {
-        anyAlive = true;
-        continue;
-      }
-      const localAge = p.age - p.delay;
-      if (localAge >= p.life) {
-        p.active = false;
-        p.sprite.visible = false;
-        continue;
-      }
-      anyAlive = true;
-      p.sprite.visible = true;
-      const t = localAge / p.life;
-      const damp = Math.exp(-p.drag * simDt);
-      p.vx *= damp;
-      p.vy = p.vy * damp + p.buoyancy * simDt;
-      p.vz *= damp;
-      p.sprite.position.x += p.vx * simDt;
-      p.sprite.position.y += p.vy * simDt;
-      p.sprite.position.z += p.vz * simDt;
-
-      const easeOut = 1 - (1 - t) * (1 - t);
-      const scale = p.startScale + (p.endScale - p.startScale) * easeOut;
-      p.sprite.scale.set(scale, scale, 1);
-
-      if (t < 0.18) {
-        tmpColor.copy(colWhiteHot).lerp(colGold, t / 0.18);
-      } else if (t < 0.48) {
-        tmpColor.copy(colGold).lerp(colOrange, (t - 0.18) / 0.3);
-      } else {
-        tmpColor.copy(colOrange).lerp(colCrimson, (t - 0.48) / 0.52);
-      }
-      p.mat.color.copy(tmpColor);
-      p.mat.opacity = t < 0.12 ? 1 : Math.pow(1 - (t - 0.12) / 0.88, 1.45);
-    }
-
-    // Smoke columns
-    for (let i = 0; i < SMOKE_COUNT; i++) {
-      const p = smokePool[i];
-      if (!p.active) continue;
-      p.age += simDt;
-      if (p.age < p.delay) {
-        anyAlive = true;
-        continue;
-      }
-      const localAge = p.age - p.delay;
-      if (localAge >= p.life) {
-        p.active = false;
-        p.sprite.visible = false;
-        continue;
-      }
-      anyAlive = true;
-      p.sprite.visible = true;
-      const t = localAge / p.life;
-      const damp = Math.exp(-p.drag * simDt);
-      p.vx *= damp;
-      p.vy = p.vy * damp + p.buoyancy * simDt;
-      p.vz *= damp;
-      p.sprite.position.x += p.vx * simDt;
-      p.sprite.position.y += p.vy * simDt;
-      p.sprite.position.z += p.vz * simDt;
-
-      const easeOut = 1 - Math.pow(1 - t, 2.2);
-      const scale = p.startScale + (p.endScale - p.startScale) * easeOut;
-      p.sprite.scale.set(scale, scale, 1);
-
-      if (p.hot && t < 0.32) {
-        tmpColor.copy(colOrange).lerp(colSmokeHot, t / 0.32);
-      } else {
-        tmpColor.copy(colSmokeDark).lerp(colSmokeMid, t * 0.82);
-      }
-      p.mat.color.copy(tmpColor);
-      const fadeIn = Math.min(1, t / 0.12);
-      const fadeOut = Math.pow(1 - t, 1.35);
-      p.mat.opacity = p.baseAlpha * fadeIn * fadeOut;
-    }
-
-    // Real detached 3D jet parts (skip/bounce on water once + giant splash plume!)
+    // Detached real 3D jet parts (skip/bounce once on water + splash!)
     for (let i = 0; i < activeWreckage.length; i++) {
       const w = activeWreckage[i];
       w.age += simDt;
@@ -1732,30 +1601,30 @@ export function createEffects(THREE, scene, textures, config) {
       w.obj.position.x += w.vx * simDt;
       w.obj.position.y += w.vy * simDt;
       w.obj.position.z += w.vz * simDt;
-
       w.obj.rotation.x += w.rx * simDt;
       w.obj.rotation.y += w.ry * simDt;
       w.obj.rotation.z += w.rz * simDt;
 
-      // Trailing smoke & occasional glowing embers off flying aircraft sections
-      if (w.age < 2.4 && w.obj.position.y > waterY + 0.6) {
-        w.smokeAccum += simDt * 11;
+      if (w.age < 2.2 && w.obj.position.y > waterY + 0.6) {
+        w.smokeAccum += simDt * 8;
         while (w.smokeAccum >= 1) {
           w.smokeAccum -= 1;
-          spawnSmokePuff(
-            w.obj.position.x,
-            w.obj.position.y,
-            w.obj.position.z,
-            randRange(-2, 2),
-            randRange(2, 6),
-            randRange(-2, 2),
-            1.6,
-            8.5,
-            randRange(0.9, 1.5),
-            0,
-            0.55,
-            i % 2 === 0 && w.age < 0.7
-          );
+          spawnSmokeParticle({
+            isCrash: true,
+            priority: 2,
+            kind: 3,
+            x: w.obj.position.x,
+            y: w.obj.position.y,
+            z: w.obj.position.z,
+            vx: randRange(-2, 2),
+            vy: randRange(2, 6),
+            vz: randRange(-2, 2),
+            startScale: 1.6,
+            endScale: 8.2,
+            life: randRange(0.85, 1.4),
+            baseAlpha: 0.52,
+            hot: i % 2 === 0 && w.age < 0.7
+          });
         }
       }
 
@@ -1769,7 +1638,7 @@ export function createEffects(THREE, scene, textures, config) {
           w.rx *= 0.62;
           w.ry *= 0.62;
           w.rz *= 0.62;
-          triggerWaterSplash(w.obj.position.x, w.obj.position.z, 1.05, w.vx, w.vz);
+          triggerWaterSplash(w.obj.position.x, w.obj.position.z, 1.0, w.vx, w.vz, true);
         } else {
           w.obj.position.y = waterY + 0.25;
           w.vy = 0;
@@ -1782,131 +1651,71 @@ export function createEffects(THREE, scene, textures, config) {
       }
     }
 
-    // Metallic debris shards
+    // Metallic instanced shrapnel shards (1 draw call)
+    let dw = 0;
     for (let i = 0; i < DEBRIS_COUNT; i++) {
-      const d = debrisPool[i];
+      const d = debrisSlots[i];
       if (!d.active) continue;
       d.age += simDt;
       if (d.age >= d.life) {
         d.active = false;
-        d.mesh.visible = false;
         continue;
       }
       anyAlive = true;
       d.vy += GRAVITY * simDt;
-      d.mesh.position.x += d.vx * simDt;
-      d.mesh.position.y += d.vy * simDt;
-      d.mesh.position.z += d.vz * simDt;
+      d.x += d.vx * simDt;
+      d.y += d.vy * simDt;
+      d.z += d.vz * simDt;
 
-      if (d.mesh.position.y <= waterY + 0.4) {
+      if (d.y <= waterY + 0.4) {
         if (!d.bounced) {
           d.bounced = true;
-          d.mesh.position.y = waterY + 0.42;
+          d.y = waterY + 0.42;
           d.vy = Math.max(4.0, Math.abs(d.vy) * 0.34);
           d.vx *= 0.62;
           d.vz *= 0.62;
-          if (i % 5 === 0) {
-            triggerWaterSplash(d.mesh.position.x, d.mesh.position.z, 0.55, d.vx, d.vz);
+          if (i % 6 === 0) {
+            triggerWaterSplash(d.x, d.z, 0.55, d.vx, d.vz, true);
           }
         } else {
-          d.mesh.position.y = waterY + 0.2;
+          d.y = waterY + 0.2;
           d.vy = 0;
           d.vx *= Math.exp(-3.0 * simDt);
           d.vz *= Math.exp(-3.0 * simDt);
         }
       }
 
-      d.mesh.rotation.x += d.rx * simDt;
-      d.mesh.rotation.y += d.ry * simDt;
-      d.mesh.rotation.z += d.rz * simDt;
+      d.ax += d.rx * simDt;
+      d.ay += d.ry * simDt;
+      d.az += d.rz * simDt;
       const t = d.age / d.life;
-      if (t > 0.74) {
-        d.mesh.scale.setScalar(d.scale * (1 - (t - 0.74) / 0.26));
-      }
+      const sc = t > 0.74 ? d.scale * (1 - (t - 0.74) / 0.26) : d.scale;
+      tmpPos.set(d.x, d.y, d.z);
+      tmpEuler.set(d.ax, d.ay, d.az);
+      tmpQuat.setFromEuler(tmpEuler);
+      tmpScale.setScalar(sc);
+      tmpMat.compose(tmpPos, tmpQuat, tmpScale);
+      debrisMesh.setMatrixAt(dw, tmpMat);
+      dw++;
     }
+    debrisMesh.count = dw;
+    debrisMesh.visible = dw > 0;
+    if (dw > 0) debrisMesh.instanceMatrix.needsUpdate = true;
 
-    // Water splash plumes
-    for (let i = 0; i < SPLASH_COUNT; i++) {
-      const p = splashPool[i];
-      if (!p.active) continue;
-      p.age += simDt;
-      if (p.age >= p.life) {
-        p.active = false;
-        p.sprite.visible = false;
-        continue;
-      }
-      anyAlive = true;
-      const t = p.age / p.life;
-      p.vy += GRAVITY * p.gravityScale * simDt;
-      p.vx *= Math.exp(-1.2 * simDt);
-      p.vz *= Math.exp(-1.2 * simDt);
-      p.sprite.position.x += p.vx * simDt;
-      p.sprite.position.y = Math.max(waterY + 0.3, p.sprite.position.y + p.vy * simDt);
-      p.sprite.position.z += p.vz * simDt;
-      const easeOut = 1 - Math.pow(1 - t, 2.0);
-      const s = p.startScale + (p.endScale - p.startScale) * easeOut;
-      p.sprite.scale.set(s * 0.92, s * 1.25, 1);
-      p.mat.opacity = p.baseAlpha * Math.pow(1 - t, 1.35);
+    syncPools();
+    if (!anyAlive) crashActive = false;
+  }
+
+  function update(dt, ...rest) {
+    if (rest.length > 0) {
+      updateFlightEffects(dt, ...rest);
+      return;
     }
-
-    // Expanding concentric ocean ripple rings
-    for (let i = 0; i < WATER_RING_COUNT; i++) {
-      const r = waterRingPool[i];
-      if (!r.active) continue;
-      r.age += simDt;
-      if (r.age < 0) {
-        anyAlive = true;
-        continue;
-      }
-      if (r.age >= r.life) {
-        r.active = false;
-        r.mesh.visible = false;
-        continue;
-      }
-      anyAlive = true;
-      r.mesh.visible = true;
-      const t = r.age / r.life;
-      const easeOut = 1 - Math.pow(1 - t, 2.2);
-      r.mesh.scale.setScalar(r.startScale + (r.endScale - r.startScale) * easeOut);
-      r.mat.opacity = r.baseAlpha * Math.pow(1 - t, 1.6);
+    if (crashActive) {
+      updateCrash(dt);
     }
-
-    // Glowing spark/ember streaks
-    for (let i = 0; i < SPARK_COUNT; i++) {
-      const s = sparkPool[i];
-      if (!s.active) continue;
-      s.age += simDt;
-      if (s.age >= s.life) {
-        s.active = false;
-        s.mesh.visible = false;
-        continue;
-      }
-      anyAlive = true;
-      const t = s.age / s.life;
-      s.vy += GRAVITY * 0.72 * simDt;
-      s.mesh.position.x += s.vx * simDt;
-      s.mesh.position.y += s.vy * simDt;
-      s.mesh.position.z += s.vz * simDt;
-
-      if (s.mesh.position.y < waterY + 0.15 && s.vy < 0) {
-        s.mesh.position.y = waterY + 0.18;
-        s.vy = -s.vy * 0.25;
-        s.vx *= 0.65;
-        s.vz *= 0.65;
-      }
-
-      tmpDir.set(s.vx, s.vy, s.vz);
-      if (tmpDir.lengthSq() > 0.001) {
-        tmpDir.normalize();
-        tmpQuat.setFromUnitVectors(sparkAxis, tmpDir);
-        s.mesh.quaternion.copy(tmpQuat);
-      }
-      s.mat.opacity = Math.pow(1 - t, 1.25);
-    }
-
-    if (!anyAlive) {
-      crashActive = false;
-    }
+    stepParticles(dt, false);
+    syncPools();
   }
 
   function getImpactCenter(out) {
@@ -1917,127 +1726,65 @@ export function createEffects(THREE, scene, textures, config) {
   function reset() {
     crashActive = false;
     crashElapsed = 0;
-    shockActive = false;
     sprayAccum = 0;
     scrapeAccum = 0;
     crashGroup.visible = false;
     clearWreckage();
 
-    flashCore.visible = false;
-    flashHalo.visible = false;
-    shockDomeAlphaU.value = 0;
-    shockDome.visible = false;
-    shockAirRing.visible = false;
-    shockWaterRing.visible = false;
+    flashLightLife = 0;
+    flashLightIsCrash = false;
     flashLight.intensity = 0;
     flashLight.visible = false;
 
-    for (let i = 0; i < SPRAY_COUNT; i++) {
-      sprayPool[i].active = false;
-      sprayPool[i].sprite.visible = false;
-    }
-    for (let i = 0; i < SCRAPE_COUNT; i++) {
-      scrapePool[i].active = false;
-      scrapePool[i].mesh.visible = false;
-    }
-    for (let i = 0; i < FIRE_COUNT; i++) {
-      firePool[i].active = false;
-      firePool[i].sprite.visible = false;
-    }
-    for (let i = 0; i < SMOKE_COUNT; i++) {
-      smokePool[i].active = false;
-      smokePool[i].sprite.visible = false;
-    }
-    for (let i = 0; i < SPLASH_COUNT; i++) {
-      splashPool[i].active = false;
-      splashPool[i].sprite.visible = false;
-    }
-    for (let i = 0; i < WATER_RING_COUNT; i++) {
-      waterRingPool[i].active = false;
-      waterRingPool[i].mesh.visible = false;
-    }
-    for (let i = 0; i < SPARK_COUNT; i++) {
-      sparkPool[i].active = false;
-      sparkPool[i].mesh.visible = false;
-    }
-    for (let i = 0; i < DEBRIS_COUNT; i++) {
-      debrisPool[i].active = false;
-      debrisPool[i].mesh.visible = false;
-    }
+    for (let i = 0; i < FIRE_COUNT; i++) fireSlots[i].active = false;
+    for (let i = 0; i < SMOKE_COUNT; i++) smokeSlots[i].active = false;
+    for (let i = 0; i < SPARK_COUNT; i++) sparkSlots[i].active = false;
+    for (let i = 0; i < RING_COUNT; i++) ringSlots[i].active = false;
+    for (let i = 0; i < DEBRIS_COUNT; i++) debrisSlots[i].active = false;
 
-    enemyLightLife = 0;
-    enemyFlashLight.intensity = 0;
-    enemyFlashLight.visible = false;
-    for (let i = 0; i < MISSILE_SMOKE_COUNT; i++) {
-      missileSmokePool[i].active = false;
-      missileSmokePool[i].sprite.visible = false;
-    }
-    for (let i = 0; i < ENEMY_FIRE_COUNT; i++) {
-      enemyFirePool[i].active = false;
-      enemyFirePool[i].sprite.visible = false;
-    }
-    for (let i = 0; i < ENEMY_SMOKE_COUNT; i++) {
-      enemySmokePool[i].active = false;
-      enemySmokePool[i].sprite.visible = false;
-    }
-    for (let i = 0; i < ENEMY_SPARK_COUNT; i++) {
-      enemySparkPool[i].active = false;
-      enemySparkPool[i].mesh.visible = false;
-    }
-    for (let i = 0; i < ENEMY_SPLASH_COUNT; i++) {
-      enemySplashPool[i].active = false;
-      enemySplashPool[i].sprite.visible = false;
-    }
-    for (let i = 0; i < ENEMY_RING_COUNT; i++) {
-      enemyRingPool[i].active = false;
-      enemyRingPool[i].mesh.visible = false;
-    }
+    fireInst.mesh.count = 0;
+    fireInst.mesh.visible = false;
+    smokeInst.mesh.count = 0;
+    smokeInst.mesh.visible = false;
+    sparkInst.mesh.count = 0;
+    sparkInst.mesh.visible = false;
+    ringInst.mesh.count = 0;
+    ringInst.mesh.visible = false;
+    debrisMesh.count = 0;
+    debrisMesh.visible = false;
   }
 
   function dispose() {
     reset();
-    scene.remove(flightGroup);
-    scene.remove(combatGroup);
+    scene.remove(group);
     scene.remove(crashGroup);
+    scene.remove(flashLight);
 
-    for (let i = 0; i < SPRAY_COUNT; i++) sprayPool[i].mat.dispose();
-    for (let i = 0; i < SCRAPE_COUNT; i++) scrapePool[i].mat.dispose();
-    for (let i = 0; i < FIRE_COUNT; i++) firePool[i].mat.dispose();
-    for (let i = 0; i < SMOKE_COUNT; i++) smokePool[i].mat.dispose();
-    for (let i = 0; i < SPLASH_COUNT; i++) splashPool[i].mat.dispose();
-    for (let i = 0; i < WATER_RING_COUNT; i++) waterRingPool[i].mat.dispose();
-    for (let i = 0; i < SPARK_COUNT; i++) sparkPool[i].mat.dispose();
-
-    for (let i = 0; i < MISSILE_SMOKE_COUNT; i++) missileSmokePool[i].mat.dispose();
-    for (let i = 0; i < ENEMY_FIRE_COUNT; i++) enemyFirePool[i].mat.dispose();
-    for (let i = 0; i < ENEMY_SMOKE_COUNT; i++) enemySmokePool[i].mat.dispose();
-    for (let i = 0; i < ENEMY_SPARK_COUNT; i++) enemySparkPool[i].mat.dispose();
-    for (let i = 0; i < ENEMY_SPLASH_COUNT; i++) enemySplashPool[i].mat.dispose();
-    for (let i = 0; i < ENEMY_RING_COUNT; i++) enemyRingPool[i].mat.dispose();
-    enemySparkGeo.dispose();
-
-    scrapeGeo.dispose();
-    domeGeo.dispose();
-    ringGeo.dispose();
+    fireGeo.dispose();
+    fireMat.dispose();
+    smokeGeo.dispose();
+    smokeMat.dispose();
     sparkGeo.dispose();
-    flashCoreMat.dispose();
-    flashHaloMat.dispose();
-    shockDomeMat.dispose();
-    shockAirMat.dispose();
-    shockWaterMat.dispose();
-
-    for (let i = 0; i < shardGeos.length; i++) shardGeos[i].dispose();
-    for (let i = 0; i < shardMats.length; i++) shardMats[i].dispose();
+    sparkMat.dispose();
+    ringGeo.dispose();
+    ringMat.dispose();
+    shardGeo.dispose();
+    shardMat.dispose();
 
     if (ownsSoftTex) softTex.dispose();
     if (ownsRingTex) ringTex.dispose();
-    if (ownsSparkTex) sparkTex.dispose();
+    if (ownsSparkTex && sparkTex !== softTex) sparkTex.dispose();
+    if (ownsSmokeTex && smokeTex !== softTex) smokeTex.dispose();
   }
 
   return {
+    update,
     updateFlightEffects,
     spawnSmokePuff: spawnMissileSmokePuff,
+    spawnMissileSmokePuff,
     spawnEnemyExplosion,
+    spawnWaterSpray,
+    spawnWallSparks,
     triggerCrash,
     updateCrash,
     triggerWaterSplash,

@@ -1,17 +1,4 @@
-import {
-  abs,
-  clamp,
-  color,
-  cos,
-  float,
-  mix,
-  oneMinus,
-  pow,
-  sin,
-  smoothstep,
-  time as tslTime,
-  uv
-} from 'three/tsl';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 const MAX_SHIPS = 5;
 const MAX_FIGHTERS = 5;
@@ -19,6 +6,8 @@ const MAX_MISSILES = 16;
 const MAX_BOLTS = 28;
 const MAX_BURSTS = 24;
 const CONTRAIL_POINTS = 18;
+const MISSILE_TRAIL_POINTS = 32;
+const MISSILE_TRAIL_FADE_SEC = 0.58;
 
 const DEFAULT_MAX_HP = 100;
 const LOCK_RADIUS_NDC = 0.34;
@@ -61,20 +50,7 @@ function distSqPointToSegment(px, py, pz, ax, ay, az, bx, by, bz) {
 }
 
 /**
- * Creates a safe WebGPU/TSL Standard NodeMaterial (with graceful plain fallback for Node checks).
- */
-function makeStdMat(THREE, opts) {
-  const Ctor = THREE.MeshStandardNodeMaterial || THREE.MeshStandardMaterial;
-  return new Ctor(opts);
-}
-
-function makeBasicMat(THREE, opts) {
-  const Ctor = THREE.MeshBasicNodeMaterial || THREE.MeshBasicMaterial;
-  return new Ctor(opts);
-}
-
-/**
- * Ensures any BufferGeometry has valid position, normal, and uv attributes (zero TSL.NormalNode warnings).
+ * Ensures any BufferGeometry has valid position, normal, and uv attributes.
  */
 function ensureNormalsAndUv(THREE, geo) {
   if (!geo.getAttribute('normal')) {
@@ -85,6 +61,88 @@ function ensureNormalsAndUv(THREE, geo) {
     geo.setAttribute('uv', new THREE.BufferAttribute(new Float32Array(count * 2), 2));
   }
   return geo;
+}
+
+/**
+ * Normalizes a geometry into a non-indexed part with strictly [position, normal, uv] (+ optional vertex color)
+ * transformed by an optional matrix, ready for safe mergeGeometries().
+ */
+function prepareMergePart(THREE, sourceGeo, opts = {}) {
+  const g = sourceGeo.index ? sourceGeo.toNonIndexed() : sourceGeo.clone();
+
+  if (opts.matrix) {
+    g.applyMatrix4(opts.matrix);
+  } else if (opts.pos || opts.rot || opts.scale) {
+    const m = new THREE.Matrix4();
+    const q = new THREE.Quaternion();
+    const e = new THREE.Euler(
+      opts.rot ? opts.rot[0] : 0,
+      opts.rot ? opts.rot[1] : 0,
+      opts.rot ? opts.rot[2] : 0,
+      'XYZ'
+    );
+    q.setFromEuler(e);
+    const p = new THREE.Vector3(
+      opts.pos ? opts.pos[0] : 0,
+      opts.pos ? opts.pos[1] : 0,
+      opts.pos ? opts.pos[2] : 0
+    );
+    const s = new THREE.Vector3(
+      opts.scale ? opts.scale[0] : 1,
+      opts.scale ? opts.scale[1] : 1,
+      opts.scale ? opts.scale[2] : 1
+    );
+    m.compose(p, q, s);
+    g.applyMatrix4(m);
+  }
+
+  ensureNormalsAndUv(THREE, g);
+
+  if (opts.pinUvY !== undefined) {
+    const uvAttr = g.getAttribute('uv');
+    for (let i = 0; i < uvAttr.count; i++) {
+      uvAttr.setY(i, opts.pinUvY);
+    }
+  }
+
+  const hasExistingColor = Boolean(g.getAttribute('color'));
+  const withColor = opts.color !== undefined;
+  const keepColor = withColor || (Boolean(opts.preserveColor) && hasExistingColor);
+  for (const attrName of Object.keys(g.attributes)) {
+    if (attrName !== 'position' && attrName !== 'normal' && attrName !== 'uv') {
+      if (!(keepColor && attrName === 'color')) {
+        g.deleteAttribute(attrName);
+      }
+    }
+  }
+
+  if (withColor) {
+    const count = g.getAttribute('position').count;
+    const c = new THREE.Color(opts.color);
+    const colors = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      colors[i * 3 + 0] = c.r;
+      colors[i * 3 + 1] = c.g;
+      colors[i * 3 + 2] = c.b;
+    }
+    g.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  }
+
+  return g;
+}
+
+/**
+ * Merges prepared parts and disposes all temporary clones immediately.
+ */
+function mergeAndDisposeParts(parts) {
+  const merged = mergeGeometries(parts, false);
+  for (let i = 0; i < parts.length; i++) {
+    parts[i].dispose();
+  }
+  if (!merged) {
+    throw new Error('combat.js: mergeGeometries failed to merge part list.');
+  }
+  return merged;
 }
 
 /**
@@ -111,23 +169,21 @@ function makeFallbackSoftTex(THREE) {
 
 /**
  * Sculpted flared naval destroyer hull geometry oriented with bow at -Z, stern at +Z, waterline y = 0.
- * Length ~70m, beam ~14.4m, forecastle rising dramatically to y = 7.4m at prow.
+ * Length ~71m (-36.5 to +34.5), beam ~14.4m, forecastle rising dramatically to y = 7.6m at prow.
  */
 function buildDestroyerHullGeometry(THREE) {
   // Stations: [z, halfWidthWaterline, halfWidthDeck, deckY, bottomY]
   const stations = [
-    [-36.5, 0.15, 0.45, 7.6, -4.0], // Knife prow tip with dramatic flared bow + deep draft
+    [-36.5, 0.15, 0.45, 7.6, -4.0],
     [-32.0, 1.4, 2.8, 7.1, -4.6],
     [-25.0, 3.6, 5.1, 6.4, -4.8],
     [-16.0, 5.5, 6.6, 5.5, -4.8],
     [-6.0, 6.6, 7.2, 4.9, -4.8],
     [8.0, 6.8, 7.2, 4.6, -4.8],
     [22.0, 6.3, 6.7, 4.3, -4.6],
-    [34.5, 5.4, 5.9, 4.1, -4.0] // Flat transom stern
+    [34.5, 5.4, 5.9, 4.1, -4.0]
   ];
 
-  // Cross-section ring: 6 vertices per station going clockwise around port -> keel -> starboard -> deck
-  // 0: port deck edge, 1: port waterline, 2: port keel, 3: stbd keel, 4: stbd waterline, 5: stbd deck edge
   const positions = [];
   const uvs = [];
   const indices = [];
@@ -163,14 +219,12 @@ function buildDestroyerHullGeometry(THREE) {
       const a1 = a + jNext;
       const b0 = b + j;
       const b1 = b + jNext;
-      // Skip deck face here; add flat cap quads separately for crisp normals
       if (j === 5) continue;
       indices.push(a0, a1, b0);
       indices.push(a1, b1, b0);
     }
   }
 
-  // Flat deck cap (port deck edge -> stbd deck edge) with crisp upward normals via duplicated verts
   const deckBase = positions.length / 3;
   for (let i = 0; i < n; i++) {
     const [z, , hwD, yD] = stations[i];
@@ -189,7 +243,6 @@ function buildDestroyerHullGeometry(THREE) {
     indices.push(s0, p1, s1);
   }
 
-  // Transom stern cap (outward +Z)
   const sternIdx = positions.length / 3;
   const st = stations[n - 1];
   const stZ = st[0];
@@ -216,8 +269,7 @@ function buildDestroyerHullGeometry(THREE) {
 }
 
 /**
- * Diagonal crimson bow stripe mesh clinging tightly proud (+0.20m) along the flared hull flank.
- * Each corner has exact [xAbs, y, z] matching the interpolated hull flare station.
+ * Diagonal crimson bow/aft stripe mesh clinging proud (+0.24m) along the flared hull flank.
  */
 function buildHullStripeGeometry(THREE, side, pTopFore, pTopAft, pBotFore, pBotAft) {
   const s = side;
@@ -231,10 +283,8 @@ function buildHullStripeGeometry(THREE, side, pTopFore, pTopAft, pBotFore, pBotA
   geo.setAttribute('position', new THREE.Float32BufferAttribute(pts, 3));
   geo.setAttribute('uv', new THREE.Float32BufferAttribute([0, 1, 1, 1, 1, 0, 0, 0], 2));
   if (side > 0) {
-    // Outward starboard (+X)
     geo.setIndex([0, 1, 2, 0, 2, 3]);
   } else {
-    // Outward port (-X)
     geo.setIndex([0, 2, 1, 0, 3, 2]);
   }
   geo.computeVertexNormals();
@@ -252,14 +302,14 @@ function buildBowSprayWingGeometry(THREE, side) {
   const indices = [];
 
   for (let i = 0; i <= segsU; i++) {
-    const u = i / segsU; // 0 at bow tip -> 1 sweeping back & out
+    const u = i / segsU;
     const z = -38.0 + u * 34.0;
     const hullX = 0.35 + Math.pow(u, 0.72) * 6.4;
     const flareOut = u * 13.5 + u * u * 4.8;
     const archPeak = Math.sin(u * Math.PI) * 6.6 + (1 - u) * 2.2;
 
     for (let j = 0; j <= segsV; j++) {
-      const v = j / segsV; // 0 at waterline -> 1 outer curling crest lip
+      const v = j / segsV;
       const x = side * (hullX + v * flareOut);
       const y = 0.85 + v * archPeak - v * v * (1.1 + u * 1.5);
       const zCurl = z + v * (3.8 + u * 4.2);
@@ -288,7 +338,7 @@ function buildBowSprayWingGeometry(THREE, side) {
 }
 
 /**
- * Wide curved V-wake foam plane sitting cleanly above the ocean wave crests (normals +Y upward).
+ * Wide curved V-wake foam plane sitting cleanly above ocean wave crests.
  */
 function buildVWakeGeometry(THREE) {
   const segsZ = 16;
@@ -298,7 +348,7 @@ function buildVWakeGeometry(THREE) {
   const indices = [];
 
   for (let i = 0; i <= segsZ; i++) {
-    const v = i / segsZ; // 0 = bow origin, 1 = far wake tail
+    const v = i / segsZ;
     const z = -39.0 + v * 195.0;
     const halfWidth = 6.5 + v * 68.0;
     for (let j = 0; j <= segsX; j++) {
@@ -330,7 +380,7 @@ function buildVWakeGeometry(THREE) {
 }
 
 /**
- * Sculpted swept wing Extrude/Buffer geometry for stylized enemy fighter jets.
+ * Sculpted swept wing ExtrudeGeometry for stylized enemy fighter jets.
  */
 function buildSweptWingGeometry(THREE, side, rootChord, tipChord, span, sweepBack, thickness) {
   const shape = new THREE.Shape();
@@ -354,692 +404,55 @@ function buildSweptWingGeometry(THREE, side, rootChord, tipChord, span, sweepBac
 }
 
 /**
- * Pure TSL Kelvin V-wake foam material (crisp white outer V-arms + turbulent frothy center trail).
+ * Builds the merged rotating twin gun turret geometry (housing + twin elevated barrels).
  */
-function createVWakeNodeMaterial(THREE) {
-  const mat = makeBasicMat(THREE, {
-    color: 0xffffff,
-    transparent: true,
-    depthWrite: false,
-    side: THREE.DoubleSide
-  });
+function buildMergedTurretGeometry(THREE) {
+  const housing = new THREE.BoxGeometry(4.4, 2.4, 4.8);
+  const barrel = new THREE.CylinderGeometry(0.24, 0.34, 8.8, 8);
 
-  if (THREE.MeshBasicNodeMaterial) {
-    const p = uv();
-    const xCentered = abs(p.x.sub(0.5)).mul(2.0); // 0 center -> 1 outer edge
-    const v = p.y; // 0 bow -> 1 aft tail
+  const barrelPivot = new THREE.Matrix4().compose(
+    new THREE.Vector3(0, 0.55, -1.6),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(0.24, 0, 0, 'XYZ')),
+    new THREE.Vector3(1, 1, 1)
+  );
+  const bLeftLocal = new THREE.Matrix4().compose(
+    new THREE.Vector3(-0.72, 0, -4.4),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0, 'XYZ')),
+    new THREE.Vector3(1, 1, 1)
+  );
+  const bRightLocal = new THREE.Matrix4().compose(
+    new THREE.Vector3(0.72, 0, -4.4),
+    new THREE.Quaternion().setFromEuler(new THREE.Euler(Math.PI / 2, 0, 0, 'XYZ')),
+    new THREE.Vector3(1, 1, 1)
+  );
 
-    // Sharp outer Kelvin V-wake crest line riding clearly above deep sapphire waves
-    const waveWobble = sin(v.mul(22.0).sub(tslTime.mul(6.2)).add(xCentered.mul(5.0))).mul(0.05);
-    const armTarget = float(0.64).add(v.mul(0.18)).add(waveWobble);
-    const armDist = abs(xCentered.sub(armTarget));
-    const outerArm = oneMinus(smoothstep(0.05, 0.28, armDist));
-
-    // Secondary inner frothy chevron wake + crisp hull waterline foam collar
-    const innerTarget = float(0.30).add(v.mul(0.14)).sub(waveWobble.mul(0.7));
-    const innerDist = abs(xCentered.sub(innerTarget));
-    const innerArm = oneMinus(smoothstep(0.04, 0.28, innerDist)).mul(0.75);
-    const hullCollar = oneMinus(smoothstep(0.18, 0.72, xCentered))
-      .mul(oneMinus(smoothstep(0.30, 0.52, v)))
-      .mul(0.95);
-
-    // Center propeller whitewash churn behind stern
-    const propWash = oneMinus(smoothstep(0.08, 0.48, xCentered))
-      .mul(smoothstep(0.28, 0.44, v))
-      .mul(0.88);
-
-    // Animated lacy ripple breakup so foam feels alive over waves
-    const rippleA = sin(v.mul(38.0).sub(tslTime.mul(8.8)).add(xCentered.mul(14.0))).mul(0.5).add(0.5);
-    const rippleB = cos(v.mul(26.0).sub(tslTime.mul(5.4)).sub(xCentered.mul(18.0))).mul(0.5).add(0.5);
-    const froth = mix(float(0.72), float(1.0), rippleA.mul(0.6).add(rippleB.mul(0.4)));
-
-    // Crisp fade-in at bow tip, smooth fade-out aft & beyond outer edges
-    const bowFade = smoothstep(0.0, 0.05, v);
-    const tailFade = oneMinus(smoothstep(0.52, 0.99, v));
-    const edgeClip = oneMinus(smoothstep(0.88, 1.0, xCentered));
-
-    const alpha = clamp(outerArm.add(innerArm).add(hullCollar).add(propWash), 0.0, 1.0)
-      .mul(froth)
-      .mul(bowFade)
-      .mul(tailFade)
-      .mul(edgeClip)
-      .mul(0.98);
-
-    // Bright icy-aqua tint transitioning to pure sunlit white crests
-    const aquaTint = color(0xbef6ff);
-    const whiteCrest = color(0xffffff);
-    mat.colorNode = mix(aquaTint, whiteCrest, smoothstep(0.12, 0.62, outerArm.add(hullCollar).add(propWash)));
-    mat.opacityNode = alpha;
-  }
-
-  return mat;
-}
-
-/**
- * Pure TSL dynamic surging white bow-spray plume material.
- */
-function createBowSprayNodeMaterial(THREE) {
-  const mat = makeBasicMat(THREE, {
-    color: 0xffffff,
-    transparent: true,
-    depthWrite: false,
-    side: THREE.DoubleSide
-  });
-
-  if (THREE.MeshBasicNodeMaterial) {
-    const p = uv();
-    const u = p.x; // 0 bow tip -> 1 aft shoulder
-    const v = p.y; // 0 waterline -> 1 spray crest
-
-    const burstA = sin(u.mul(18.0).sub(tslTime.mul(9.5)).add(v.mul(8.0))).mul(0.5).add(0.5);
-    const burstB = cos(u.mul(28.0).sub(tslTime.mul(12.0)).sub(v.mul(11.0))).mul(0.5).add(0.5);
-    const foam = burstA.mul(0.55).add(burstB.mul(0.45));
-
-    const edgeU = smoothstep(0.0, 0.10, u).mul(oneMinus(smoothstep(0.68, 1.0, u)));
-    const edgeV = smoothstep(0.0, 0.12, v).mul(oneMinus(smoothstep(0.66, 0.99, v)));
-    const alpha = clamp(edgeU.mul(edgeV).mul(foam.mul(0.85).add(0.52)), 0.0, 1.0);
-
-    mat.colorNode = mix(color(0xe4fbff), color(0xffffff), smoothstep(0.16, 0.62, v));
-    mat.opacityNode = alpha;
-  }
-
-  return mat;
-}
-
-/**
- * Pure TSL glowing flame plume material (enemy fighter afterburners + homing missile exhaust).
- */
-function createFlameNodeMaterial(THREE, innerHex, outerHex) {
-  const mat = makeBasicMat(THREE, {
-    color: outerHex,
-    transparent: true,
-    depthWrite: false,
-    blending: THREE.AdditiveBlending,
-    side: THREE.DoubleSide
-  });
-
-  if (THREE.MeshBasicNodeMaterial) {
-    const p = uv();
-    const flicker = sin(tslTime.mul(38.0).add(p.y.mul(16.0))).mul(0.14).add(0.86);
-    const core = pow(oneMinus(clamp(p.y, 0.0, 1.0)), float(1.45));
-    mat.colorNode = mix(color(outerHex), color(innerHex), clamp(core.mul(1.35), 0.0, 1.0));
-    mat.opacityNode = clamp(core.mul(flicker).mul(1.15), 0.0, 1.0);
-  }
-
-  return mat;
-}
-
-/**
- * Pure TSL white curved contrail ribbon material.
- */
-function createContrailNodeMaterial(THREE) {
-  const mat = makeBasicMat(THREE, {
-    color: 0xffffff,
-    transparent: true,
-    depthWrite: false,
-    side: THREE.DoubleSide
-  });
-
-  if (THREE.MeshBasicNodeMaterial) {
-    const p = uv();
-    const crossFade = oneMinus(abs(p.x.sub(0.5)).mul(2.0));
-    const softEdge = pow(clamp(crossFade, 0.0, 1.0), float(1.75));
-    const lengthFade = oneMinus(smoothstep(0.08, 0.96, p.y)).mul(smoothstep(0.0, 0.08, p.y));
-    mat.colorNode = mix(color(0xd8efff), color(0xffffff), smoothstep(0.2, 0.88, softEdge));
-    mat.opacityNode = softEdge.mul(lengthFade).mul(0.56);
-  }
-
-  return mat;
-}
-
-/**
- * Builds a complete stylized battleship-grey naval destroyer with red diagonal bow stripe,
- * twin rotating gun turrets, multi-tier bridge superstructure, tall lattice radar mast,
- * stern helipad, dynamic bow spray, and trailing white Kelvin V-wake!
- */
-function buildDestroyerRig(THREE, mats, sharedGeos, id) {
-  const root = new THREE.Group();
-  root.name = `enemy_destroyer_${id}`;
-
-  const bodyTilt = new THREE.Group();
-  root.add(bodyTilt);
-
-  // Main sculpted flared hull
-  const hull = new THREE.Mesh(sharedGeos.shipHull, mats.hull);
-  bodyTilt.add(hull);
-
-  // Dark waterline boot-top trim flanking the hull
-  const wlPort = new THREE.Mesh(sharedGeos.waterlinePort, mats.waterline);
-  const wlStbd = new THREE.Mesh(sharedGeos.waterlineStbd, mats.waterline);
-  bodyTilt.add(wlPort, wlStbd);
-
-  // BOLD crimson-red diagonal bow stripes (iconic reference-image warship livery!)
-  const bowStripeP = new THREE.Mesh(sharedGeos.bowStripePort, mats.stripeRed);
-  const bowStripeS = new THREE.Mesh(sharedGeos.bowStripeStbd, mats.stripeRed);
-  const aftStripeP = new THREE.Mesh(sharedGeos.aftStripePort, mats.stripeRed);
-  const aftStripeS = new THREE.Mesh(sharedGeos.aftStripeStbd, mats.stripeRed);
-  bodyTilt.add(bowStripeP, bowStripeS, aftStripeP, aftStripeS);
-
-  // Main dark slate deck plates + raised forecastle deck step
-  const deckFore = new THREE.Mesh(sharedGeos.deckFore, mats.deck);
-  deckFore.position.set(0, 5.55, -18.5);
-  deckFore.rotation.x = 0.085;
-  bodyTilt.add(deckFore);
-
-  const deckMid = new THREE.Mesh(sharedGeos.deckMid, mats.deck);
-  deckMid.position.set(0, 4.65, 11.0);
-  bodyTilt.add(deckMid);
-
-  // Helipad markings on stern deck
-  const heliRing = new THREE.Mesh(sharedGeos.heliRing, mats.helipadWhite);
-  heliRing.position.set(0, 4.78, 25.5);
-  heliRing.rotation.x = -Math.PI / 2;
-  bodyTilt.add(heliRing);
-
-  // Multi-tier bridge superstructure
-  const deckhouse = new THREE.Mesh(sharedGeos.deckhouse, mats.hullUpper);
-  deckhouse.position.set(0, 6.75, 1.0);
-  bodyTilt.add(deckhouse);
-
-  const hangar = new THREE.Mesh(sharedGeos.hangar, mats.hullUpper);
-  hangar.position.set(0, 6.5, 12.2);
-  bodyTilt.add(hangar);
-
-  const hangarDoor = new THREE.Mesh(sharedGeos.hangarDoor, mats.waterline);
-  hangarDoor.position.set(0, 6.1, 16.32);
-  bodyTilt.add(hangarDoor);
-
-  const bridgeBase = new THREE.Mesh(sharedGeos.bridgeBase, mats.hullUpper);
-  bridgeBase.position.set(0, 9.75, -6.5);
-  bodyTilt.add(bridgeBase);
-
-  const pilotHouse = new THREE.Mesh(sharedGeos.pilotHouse, mats.hullUpper);
-  pilotHouse.position.set(0, 12.35, -7.2);
-  bodyTilt.add(pilotHouse);
-
-  // Bridge wraparound dark sapphire glass windows
-  const bridgeWinF = new THREE.Mesh(sharedGeos.bridgeWinFront, mats.window);
-  bridgeWinF.position.set(0, 12.45, -10.55);
-  bodyTilt.add(bridgeWinF);
-
-  const bridgeWinP = new THREE.Mesh(sharedGeos.bridgeWinSide, mats.window);
-  bridgeWinP.position.set(-4.35, 12.45, -7.4);
-  bodyTilt.add(bridgeWinP);
-
-  const bridgeWinS = new THREE.Mesh(sharedGeos.bridgeWinSide, mats.window);
-  bridgeWinS.position.set(4.35, 12.45, -7.4);
-  bodyTilt.add(bridgeWinS);
-
-  // Bridge roof wing nav lights (port red / stbd green)
-  const navPort = new THREE.Mesh(sharedGeos.navBulb, mats.beaconRed);
-  navPort.position.set(-5.6, 13.0, -7.2);
-  const navStbd = new THREE.Mesh(sharedGeos.navBulb, mats.beaconGreen);
-  navStbd.position.set(5.6, 13.0, -7.2);
-  bodyTilt.add(navPort, navStbd);
-
-  // Angled naval smokestack funnel with charcoal exhaust cap
-  const funnel = new THREE.Mesh(sharedGeos.funnel, mats.hullUpper);
-  funnel.position.set(0, 11.4, 3.8);
-  funnel.rotation.x = 0.14;
-  bodyTilt.add(funnel);
-
-  const funnelCap = new THREE.Mesh(sharedGeos.funnelCap, mats.gunMetal);
-  funnelCap.position.set(0, 14.3, 4.2);
-  funnelCap.rotation.x = 0.14;
-  bodyTilt.add(funnelCap);
-
-  // Compact naval lattice radar mast (strictly <= 15.7m world Y so jet sweeps cleanly overhead!)
-  const mastGroup = new THREE.Group();
-  mastGroup.position.set(0, 12.05, -4.5);
-  bodyTilt.add(mastGroup);
-
-  const mastSpine = new THREE.Mesh(sharedGeos.mastSpine, mats.gunMetal);
-  mastSpine.scale.set(1.0, 0.36, 1.0);
-  mastSpine.position.set(0, 1.95, 0);
-  mastGroup.add(mastSpine);
-
-  const strutOffsets = [
-    [-1.4, -1.2],
-    [1.4, -1.2],
-    [-1.4, 1.2],
-    [1.4, 1.2]
+  const parts = [
+    prepareMergePart(THREE, housing, { color: 0xaabbc9 }),
+    prepareMergePart(THREE, barrel, { color: 0x2b343e, matrix: new THREE.Matrix4().multiplyMatrices(barrelPivot, bLeftLocal) }),
+    prepareMergePart(THREE, barrel, { color: 0x2b343e, matrix: new THREE.Matrix4().multiplyMatrices(barrelPivot, bRightLocal) })
   ];
-  for (let i = 0; i < 4; i++) {
-    const [sx, sz] = strutOffsets[i];
-    const leg = new THREE.Mesh(sharedGeos.mastLeg, mats.gunMetal);
-    leg.scale.set(1.0, 0.36, 1.0);
-    leg.position.set(sx * 0.52, 1.55, sz * 0.52);
-    leg.rotation.z = sx > 0 ? 0.18 : -0.18;
-    leg.rotation.x = sz > 0 ? -0.15 : 0.15;
-    mastGroup.add(leg);
-  }
-
-  const yardLow = new THREE.Mesh(sharedGeos.yardarmLow, mats.hullUpper);
-  yardLow.position.set(0, 2.05, 0);
-  mastGroup.add(yardLow);
-
-  const yardHigh = new THREE.Mesh(sharedGeos.yardarmHigh, mats.hullUpper);
-  yardHigh.position.set(0, 3.05, 0);
-  mastGroup.add(yardHigh);
-
-  // Spinning radar scanner bar
-  const radarSpinner = new THREE.Group();
-  radarSpinner.position.set(0, 3.55, 0);
-  const radarBar = new THREE.Mesh(sharedGeos.radarBar, mats.helipadWhite);
-  radarSpinner.add(radarBar);
-  mastGroup.add(radarSpinner);
-
-  // White radome sphere & mast tip red beacon (spherical, max world Y <= 15.6m!)
-  const radome = new THREE.Mesh(sharedGeos.radome, mats.helipadWhite);
-  radome.position.set(0, 1.15, 3.2);
-  mastGroup.add(radome);
-
-  const mastBeacon = new THREE.Mesh(sharedGeos.navBulb, mats.beaconRed);
-  mastBeacon.scale.setScalar(1.25);
-  mastBeacon.position.set(0, 4.05, 0);
-  mastGroup.add(mastBeacon);
-
-  // Front twin gun turret (aims toward approaching jet!)
-  function buildTurret(zPos, yPos) {
-    const tGroup = new THREE.Group();
-    tGroup.position.set(0, yPos, zPos);
-
-    const housing = new THREE.Mesh(sharedGeos.turretHousing, mats.hullUpper);
-    tGroup.add(housing);
-
-    const barrelGroup = new THREE.Group();
-    barrelGroup.position.set(0, 0.55, -1.6);
-    barrelGroup.rotation.x = 0.24; // Elevated aggressively
-    const bLeft = new THREE.Mesh(sharedGeos.gunBarrel, mats.gunMetal);
-    bLeft.rotation.x = Math.PI / 2;
-    bLeft.position.set(-0.72, 0, -4.4);
-    const bRight = new THREE.Mesh(sharedGeos.gunBarrel, mats.gunMetal);
-    bRight.rotation.x = Math.PI / 2;
-    bRight.position.set(0.72, 0, -4.4);
-    barrelGroup.add(bLeft, bRight);
-    tGroup.add(barrelGroup);
-
-    const muzzleTip = new THREE.Object3D();
-    muzzleTip.position.set(0, 0, -8.8);
-    barrelGroup.add(muzzleTip);
-
-    bodyTilt.add(tGroup);
-    return { tGroup, barrelGroup, muzzleTip };
-  }
-
-  const foreTurret = buildTurret(-19.5, 6.2);
-  const aftTurret = buildTurret(19.0, 5.2);
-  aftTurret.tGroup.rotation.y = Math.PI;
-
-  // Dynamic white bow spray wings + wide trailing V-wake foam across waves!
-  const bowSprayPort = new THREE.Mesh(sharedGeos.bowSprayPort, mats.bowSpray);
-  const bowSprayStbd = new THREE.Mesh(sharedGeos.bowSprayStbd, mats.bowSpray);
-  bowSprayPort.renderOrder = 4;
-  bowSprayStbd.renderOrder = 4;
-  root.add(bowSprayPort, bowSprayStbd);
-
-  const vWake = new THREE.Mesh(sharedGeos.vWake, mats.vWake);
-  vWake.renderOrder = 3;
-  root.add(vWake);
-
-  // Persistent fiery deck-hit flame (visible after taking damage, just like right destroyer in ref!)
-  const deckFire = new THREE.Sprite(mats.fireSprite);
-  deckFire.position.set(0, 8.8, -14.5);
-  deckFire.scale.set(16, 16, 1);
-  deckFire.visible = false;
-  bodyTilt.add(deckFire);
-
-  return {
-    root,
-    bodyTilt,
-    radarSpinner,
-    foreTurret,
-    aftTurret,
-    bowSprayPort,
-    bowSprayStbd,
-    vWake,
-    deckFire
-  };
+  housing.dispose();
+  barrel.dispose();
+  return mergeAndDisposeParts(parts);
 }
 
 /**
- * Builds a sleek stylized grey-white & crimson enemy fighter jet with twin glowing afterburners.
+ * Builds the merged static destroyer superstructure/deck/waterline/crimson bow stripes/mast/funnel/radome/aft-turret.
+ * Peak world Y strictly <= 15.5m (with bodyTilt worldY max ~ -1.09m -> max local Y <= 16.53m).
  */
-function buildEnemyFighterRig(THREE, mats, sharedGeos, id) {
-  const root = new THREE.Group();
-  root.name = `enemy_fighter_${id}`;
-
-  const fuselage = new THREE.Mesh(sharedGeos.fighterFuselage, mats.fighterBody);
-  fuselage.rotation.x = Math.PI / 2;
-  root.add(fuselage);
-
-  const nose = new THREE.Mesh(sharedGeos.fighterNose, mats.fighterRed);
-  nose.rotation.x = -Math.PI / 2;
-  nose.position.set(0, 0, -6.7);
-  root.add(nose);
-
-  const spine = new THREE.Mesh(sharedGeos.fighterSpine, mats.fighterTrim);
-  spine.position.set(0, 0.72, 0.2);
-  root.add(spine);
-
-  const canopy = new THREE.Mesh(sharedGeos.fighterCanopy, mats.window);
-  canopy.scale.set(0.85, 0.72, 2.25);
-  canopy.position.set(0, 0.92, -2.5);
-  root.add(canopy);
-
-  // Swept main wings with bold red wingtips
-  const wingL = new THREE.Mesh(sharedGeos.fighterWingL, mats.fighterBody);
-  wingL.position.set(-0.9, -0.05, 0.9);
-  root.add(wingL);
-  const wingR = new THREE.Mesh(sharedGeos.fighterWingR, mats.fighterBody);
-  wingR.position.set(0.9, -0.05, 0.9);
-  root.add(wingR);
-
-  const tipL = new THREE.Mesh(sharedGeos.fighterWingTip, mats.fighterRed);
-  tipL.position.set(-6.4, -0.02, 4.1);
-  tipL.rotation.y = 0.42;
-  root.add(tipL);
-  const tipR = new THREE.Mesh(sharedGeos.fighterWingTip, mats.fighterRed);
-  tipR.position.set(6.4, -0.02, 4.1);
-  tipR.rotation.y = -0.42;
-  root.add(tipR);
-
-  // Horizontal stabilators
-  const stabL = new THREE.Mesh(sharedGeos.fighterStabL, mats.fighterBody);
-  stabL.position.set(-1.1, -0.05, 5.2);
-  root.add(stabL);
-  const stabR = new THREE.Mesh(sharedGeos.fighterStabR, mats.fighterBody);
-  stabR.position.set(1.1, -0.05, 5.2);
-  root.add(stabR);
-
-  // Canted twin vertical stabilizer fins with crimson accents
-  const finL = new THREE.Mesh(sharedGeos.fighterFin, mats.fighterRed);
-  finL.position.set(-1.55, 1.35, 5.0);
-  finL.rotation.z = 0.34;
-  root.add(finL);
-  const finR = new THREE.Mesh(sharedGeos.fighterFin, mats.fighterRed);
-  finR.position.set(1.55, 1.35, 5.0);
-  finR.rotation.z = -0.34;
-  root.add(finR);
-
-  // Twin side air intakes
-  const intakeL = new THREE.Mesh(sharedGeos.fighterIntake, mats.fighterTrim);
-  intakeL.position.set(-1.32, -0.25, -1.6);
-  const intakeR = new THREE.Mesh(sharedGeos.fighterIntake, mats.fighterTrim);
-  intakeR.position.set(1.32, -0.25, -1.6);
-  root.add(intakeL, intakeR);
-
-  // Twin glowing orange afterburner cones
-  const abL = new THREE.Mesh(sharedGeos.fighterAfterburner, mats.enemyFlame);
-  abL.rotation.x = Math.PI / 2;
-  abL.position.set(-0.62, 0.0, 9.2);
-  const abR = new THREE.Mesh(sharedGeos.fighterAfterburner, mats.enemyFlame);
-  abR.rotation.x = Math.PI / 2;
-  abR.position.set(0.62, 0.0, 9.2);
-  root.add(abL, abR);
-
-  const glowL = new THREE.Sprite(mats.fireSprite);
-  glowL.scale.set(3.4, 3.4, 1);
-  glowL.position.set(-0.62, 0, 6.9);
-  const glowR = new THREE.Sprite(mats.fireSprite);
-  glowR.scale.set(3.4, 3.4, 1);
-  glowR.position.set(0.62, 0, 6.9);
-  root.add(glowL, glowR);
-
-  return { root, abL, abR, glowL, glowR };
-}
-
-/**
- * Dynamic world-space contrail ribbon updated every frame behind each enemy fighter wingtip.
- */
-function createContrailRibbon(THREE, scene, mat) {
-  const n = CONTRAIL_POINTS;
-  const positions = new Float32Array(n * 2 * 3);
-  const normals = new Float32Array(n * 2 * 3);
-  const uvs = new Float32Array(n * 2 * 2);
-  const indices = [];
-
-  for (let i = 0; i < n; i++) {
-    const v = i / (n - 1);
-    uvs[i * 4 + 0] = 0;
-    uvs[i * 4 + 1] = v;
-    uvs[i * 4 + 2] = 1;
-    uvs[i * 4 + 3] = v;
-
-    normals[i * 6 + 1] = 1;
-    normals[i * 6 + 4] = 1;
-
-    if (i < n - 1) {
-      const a = i * 2;
-      const b = a + 1;
-      const c = a + 2;
-      const d = a + 3;
-      indices.push(a, c, b, b, c, d);
-    }
-  }
-
-  const geo = new THREE.BufferGeometry();
-  const posAttr = new THREE.BufferAttribute(positions, 3);
-  posAttr.setUsage(THREE.DynamicDrawUsage);
-  geo.setAttribute('position', posAttr);
-  geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
-  geo.setIndex(indices);
-
-  const mesh = new THREE.Mesh(geo, mat);
-  mesh.frustumCulled = false;
-  mesh.visible = false;
-  scene.add(mesh);
-
-  const history = [];
-  for (let i = 0; i < n; i++) {
-    history.push({ x: 0, y: 0, z: 0 });
-  }
-
-  let initialized = false;
-
-  function resetAt(x, y, z, backX, backY, backZ) {
-    for (let i = 0; i < n; i++) {
-      history[i].x = x + backX * i * 5.5;
-      history[i].y = y + backY * i * 5.5;
-      history[i].z = z + backZ * i * 5.5;
-    }
-    initialized = true;
-    mesh.visible = true;
-  }
-
-  function push(x, y, z, rightX, rightY, rightZ, halfWidth = 0.34) {
-    if (!initialized) {
-      resetAt(x, y, z, 0, 0, 1);
-    }
-    for (let i = n - 1; i > 0; i--) {
-      history[i].x = history[i - 1].x;
-      history[i].y = history[i - 1].y;
-      history[i].z = history[i - 1].z;
-    }
-    history[0].x = x;
-    history[0].y = y;
-    history[0].z = z;
-
-    for (let i = 0; i < n; i++) {
-      const t = i / (n - 1);
-      const w = halfWidth * (0.55 + t * 1.45);
-      const px = history[i].x;
-      const py = history[i].y;
-      const pz = history[i].z;
-
-      const idx = i * 6;
-      positions[idx + 0] = px - rightX * w;
-      positions[idx + 1] = py - rightY * w;
-      positions[idx + 2] = pz - rightZ * w;
-      positions[idx + 3] = px + rightX * w;
-      positions[idx + 4] = py + rightY * w;
-      positions[idx + 5] = pz + rightZ * w;
-    }
-    posAttr.needsUpdate = true;
-    mesh.visible = true;
-  }
-
-  function hide() {
-    mesh.visible = false;
-    initialized = false;
-  }
-
-  function dispose() {
-    scene.remove(mesh);
-    geo.dispose();
-  }
-
-  return { resetAt, push, hide, dispose };
-}
-
-/**
- * Builds the combat subsystem: pooled naval destroyers, banking enemy fighters,
- * auto-lock crosshair targeting, curving homing missiles w/ thick white smoke plumes,
- * and readable enemy flak/tracer counter-fire!
- */
-export function createCombat(THREE, scene, textures = {}, track, config = {}) {
-  const worldCfg = config.WORLD || config;
-  const baseSpeed = worldCfg.BASE_SPEED || 900;
-  const baseHalfWidth = worldCfg.BASE_HALF_WIDTH || 195;
-
-  const combatGroup = new THREE.Group();
-  combatGroup.name = 'combat_system';
-  scene.add(combatGroup);
-
-  const softTex = textures.softParticle || makeFallbackSoftTex(THREE);
-  const ownedTextures = [];
-  if (!textures.softParticle && softTex) ownedTextures.push(softTex);
-
-  // Materials (pure Three.js WebGPU / TSL NodeMaterials!)
-  const mats = {
-    hull: makeStdMat(THREE, {
-      color: textures.warshipHullMap ? 0xb4c2ce : 0x8295a6,
-      map: textures.warshipHullMap || null,
-      roughness: 0.50,
-      metalness: 0.30
-    }),
-    hullUpper: makeStdMat(THREE, {
-      color: 0xaabbc9,
-      roughness: 0.46,
-      metalness: 0.22
-    }),
-    deck: makeStdMat(THREE, {
-      color: 0x455362,
-      roughness: 0.72,
-      metalness: 0.20
-    }),
-    waterline: makeStdMat(THREE, {
-      color: 0x1d2938,
-      roughness: 0.44,
-      metalness: 0.38
-    }),
-    stripeRed: makeStdMat(THREE, {
-      color: 0xe22c29,
-      emissive: 0x330505,
-      emissiveIntensity: 0.65,
-      roughness: 0.42,
-      metalness: 0.16,
-      side: THREE.DoubleSide
-    }),
-    window: makeStdMat(THREE, {
-      color: 0x0b1c30,
-      roughness: 0.08,
-      metalness: 0.88
-    }),
-    gunMetal: makeStdMat(THREE, {
-      color: 0x2b343e,
-      roughness: 0.38,
-      metalness: 0.78
-    }),
-    helipadWhite: makeBasicMat(THREE, {
-      color: 0xf1f6fa,
-      side: THREE.DoubleSide
-    }),
-    beaconRed: makeBasicMat(THREE, { color: 0xff3b2f }),
-    beaconGreen: makeBasicMat(THREE, { color: 0x36e66d }),
-    vWake: createVWakeNodeMaterial(THREE),
-    bowSpray: createBowSprayNodeMaterial(THREE),
-    fighterBody: makeStdMat(THREE, {
-      color: 0xe1e8ef,
-      roughness: 0.34,
-      metalness: 0.44
-    }),
-    fighterTrim: makeStdMat(THREE, {
-      color: 0x333f4d,
-      roughness: 0.48,
-      metalness: 0.48
-    }),
-    fighterRed: makeStdMat(THREE, {
-      color: 0xe5302a,
-      emissive: 0x260505,
-      emissiveIntensity: 0.5,
-      roughness: 0.36,
-      metalness: 0.22
-    }),
-    enemyFlame: createFlameNodeMaterial(THREE, 0xfff5c0, 0xff6208),
-    missileBody: makeStdMat(THREE, {
-      color: 0xf4f7fb,
-      emissive: 0x22262c,
-      roughness: 0.28,
-      metalness: 0.35
-    }),
-    missileRed: makeStdMat(THREE, {
-      color: 0xf02b24,
-      emissive: 0x550806,
-      roughness: 0.32,
-      metalness: 0.22
-    }),
-    missileGold: makeStdMat(THREE, {
-      color: 0xffc82e,
-      emissive: 0x442a00,
-      roughness: 0.28,
-      metalness: 0.55
-    }),
-    missileFlame: createFlameNodeMaterial(THREE, 0xffffff, 0xff7a12),
-    boltCore: makeBasicMat(THREE, {
-      color: 0xfff7bf,
-      transparent: true,
-      opacity: 0.98
-    }),
-    boltGlow: makeBasicMat(THREE, {
-      color: 0xff7a18,
-      transparent: true,
-      opacity: 0.72,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
-    }),
-    contrail: createContrailNodeMaterial(THREE),
-    fireSprite: new (THREE.SpriteNodeMaterial || THREE.SpriteMaterial)({
-      map: softTex,
-      color: 0xff9426,
-      transparent: true,
-      opacity: 0.95,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
-    }),
-    flareSprite: new (THREE.SpriteNodeMaterial || THREE.SpriteMaterial)({
-      map: softTex,
-      color: 0xffc45e,
-      transparent: true,
-      opacity: 0.96,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false
-    })
-  };
-
-  // Exact hull surface interpolator matching buildDestroyerHullGeometry stations
+function buildMergedDestroyerSuperstructureGeometry(THREE, turretMergedGeo) {
   const hullStations = [
-    [-36.5, 0.15, 0.45, 7.6, -1.6],
-    [-32.0, 1.4, 2.8, 7.1, -2.0],
-    [-25.0, 3.6, 5.1, 6.4, -2.2],
-    [-16.0, 5.5, 6.6, 5.5, -2.2],
-    [-6.0, 6.6, 7.2, 4.9, -2.2],
-    [8.0, 6.8, 7.2, 4.6, -2.2],
-    [22.0, 6.3, 6.7, 4.3, -2.0],
-    [34.5, 5.4, 5.9, 4.1, -1.6]
+    [-36.5, 0.15, 0.45, 7.6],
+    [-32.0, 1.4, 2.8, 7.1],
+    [-25.0, 3.6, 5.1, 6.4],
+    [-16.0, 5.5, 6.6, 5.5],
+    [-6.0, 6.6, 7.2, 4.9],
+    [8.0, 6.8, 7.2, 4.6],
+    [22.0, 6.3, 6.7, 4.3],
+    [34.5, 5.4, 5.9, 4.1]
   ];
-  function hullFlankPt(z, y, proud = 0.22) {
+
+  function hullFlankPt(z, y, proud = 0.24) {
     let i = 0;
     while (i < hullStations.length - 2 && hullStations[i + 1][0] < z) i++;
     const a = hullStations[i];
@@ -1051,7 +464,8 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     const v = clampVal((y - 0.35) / Math.max(0.1, yD - 0.35), 0, 1);
     return [lerp(hwW, hwD, v) + proud, y, z];
   }
-  function buildWaterlineBandGeometry(side) {
+
+  function buildWaterlineBand(side) {
     const pts = [];
     const uvs = [];
     const idx = [];
@@ -1078,96 +492,991 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     return geo;
   }
 
-  // Shared geometries (all strictly carry position, normal, uv!)
-  const sharedGeos = {
-    shipHull: buildDestroyerHullGeometry(THREE),
-    waterlinePort: buildWaterlineBandGeometry(-1),
-    waterlineStbd: buildWaterlineBandGeometry(1),
-    // Bold crimson diagonal bow stripe hugging the flared warship prow!
-    bowStripePort: buildHullStripeGeometry(
-      THREE,
-      -1,
-      hullFlankPt(-25.8, 5.95, 0.24),
-      hullFlankPt(-20.6, 5.55, 0.24),
-      hullFlankPt(-31.2, 0.55, 0.24),
-      hullFlankPt(-26.2, 0.55, 0.24)
-    ),
-    bowStripeStbd: buildHullStripeGeometry(
-      THREE,
-      1,
-      hullFlankPt(-25.8, 5.95, 0.24),
-      hullFlankPt(-20.6, 5.55, 0.24),
-      hullFlankPt(-31.2, 0.55, 0.24),
-      hullFlankPt(-26.2, 0.55, 0.24)
-    ),
-    aftStripePort: buildHullStripeGeometry(
-      THREE,
-      -1,
-      hullFlankPt(10.5, 4.35, 0.24),
-      hullFlankPt(15.2, 4.25, 0.24),
-      hullFlankPt(7.2, 0.55, 0.24),
-      hullFlankPt(11.8, 0.55, 0.24)
-    ),
-    aftStripeStbd: buildHullStripeGeometry(
-      THREE,
-      1,
-      hullFlankPt(10.5, 4.35, 0.24),
-      hullFlankPt(15.2, 4.25, 0.24),
-      hullFlankPt(7.2, 0.55, 0.24),
-      hullFlankPt(11.8, 0.55, 0.24)
-    ),
-    deckFore: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(9.6, 0.5, 22.0)),
-    deckMid: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(12.2, 0.5, 44.0)),
-    heliRing: ensureNormalsAndUv(THREE, new THREE.RingGeometry(3.4, 4.4, 24)),
-    deckhouse: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(9.6, 3.8, 22.0)),
-    hangar: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(8.8, 3.6, 8.6)),
-    hangarDoor: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(5.2, 2.7, 0.4)),
-    bridgeBase: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(8.2, 3.4, 9.2)),
-    pilotHouse: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(9.4, 2.3, 6.8)),
-    bridgeWinFront: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(7.9, 1.05, 0.35)),
-    bridgeWinSide: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(0.35, 1.05, 4.8)),
-    navBulb: ensureNormalsAndUv(THREE, new THREE.SphereGeometry(0.45, 8, 8)),
-    funnel: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(4.4, 5.4, 6.4)),
-    funnelCap: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(4.7, 1.1, 6.7)),
-    mastSpine: ensureNormalsAndUv(THREE, new THREE.CylinderGeometry(0.38, 0.85, 10.8, 8)),
-    mastLeg: ensureNormalsAndUv(THREE, new THREE.CylinderGeometry(0.18, 0.24, 9.2, 6)),
-    yardarmLow: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(8.2, 0.35, 0.45)),
-    yardarmHigh: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(5.4, 0.32, 0.4)),
-    radarBar: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(5.2, 0.55, 0.85)),
-    radome: ensureNormalsAndUv(THREE, new THREE.SphereGeometry(1.5, 12, 10)),
-    turretHousing: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(4.4, 2.4, 4.8)),
-    gunBarrel: ensureNormalsAndUv(THREE, new THREE.CylinderGeometry(0.24, 0.34, 8.8, 8)),
-    bowSprayPort: buildBowSprayWingGeometry(THREE, -1),
-    bowSprayStbd: buildBowSprayWingGeometry(THREE, 1),
-    vWake: buildVWakeGeometry(THREE),
+  const COL_UPPER = 0xaabbc9;
+  const COL_DECK = 0x455362;
+  const COL_WATERLINE = 0x1d2938;
+  const COL_RED_STRIPE = 0xee2f2a;
+  const COL_WINDOW = 0x0b1c30;
+  const COL_GUNMETAL = 0x2b343e;
+  const COL_WHITE = 0xf1f6fa;
+  const COL_NAV_RED = 0xff3b2f;
+  const COL_NAV_GREEN = 0x36e66d;
 
-    // Enemy fighter jet geometries
-    fighterFuselage: ensureNormalsAndUv(THREE, new THREE.CylinderGeometry(0.75, 1.18, 12.2, 12)),
-    fighterNose: ensureNormalsAndUv(THREE, new THREE.ConeGeometry(0.76, 3.6, 12)),
-    fighterSpine: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(1.25, 0.72, 7.6)),
-    fighterCanopy: ensureNormalsAndUv(THREE, new THREE.SphereGeometry(0.88, 14, 10)),
-    fighterWingL: buildSweptWingGeometry(THREE, -1, 4.8, 1.7, 6.1, 3.1, 0.26),
-    fighterWingR: buildSweptWingGeometry(THREE, 1, 4.8, 1.7, 6.1, 3.1, 0.26),
-    fighterWingTip: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(1.2, 0.32, 2.2)),
-    fighterStabL: buildSweptWingGeometry(THREE, -1, 2.4, 0.9, 2.9, 1.35, 0.18),
-    fighterStabR: buildSweptWingGeometry(THREE, 1, 2.4, 0.9, 2.9, 1.35, 0.18),
-    fighterFin: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(0.26, 2.65, 2.4)),
-    fighterIntake: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(0.85, 0.92, 4.2)),
-    fighterAfterburner: ensureNormalsAndUv(THREE, new THREE.ConeGeometry(0.68, 5.8, 10)),
+  const tempGeos = [];
+  const trackTmp = (g) => {
+    tempGeos.push(g);
+    return g;
+  };
+  const parts = [];
 
-    // Player homing missile geometry
-    missileBody: ensureNormalsAndUv(THREE, new THREE.CylinderGeometry(0.32, 0.38, 4.0, 10)),
-    missileNose: ensureNormalsAndUv(THREE, new THREE.ConeGeometry(0.33, 1.25, 10)),
-    missileCollar: ensureNormalsAndUv(THREE, new THREE.CylinderGeometry(0.39, 0.39, 0.42, 10)),
-    missileFin: ensureNormalsAndUv(THREE, new THREE.BoxGeometry(1.45, 0.08, 0.85)),
-    missileFlame: ensureNormalsAndUv(THREE, new THREE.ConeGeometry(0.55, 6.4, 8)),
+  // Waterline boot-top trim
+  parts.push(prepareMergePart(THREE, trackTmp(buildWaterlineBand(-1)), { color: COL_WATERLINE }));
+  parts.push(prepareMergePart(THREE, trackTmp(buildWaterlineBand(1)), { color: COL_WATERLINE }));
 
-    // Enemy flak/tracer bolt geometry
-    boltCore: ensureNormalsAndUv(THREE, new THREE.CylinderGeometry(0.45, 0.45, 12.0, 8)),
-    boltGlow: ensureNormalsAndUv(THREE, new THREE.CylinderGeometry(1.55, 1.55, 16.5, 8))
+  // Bold crimson diagonal bow & aft stripes hugging the flared warship prow
+  const bowStripes = [
+    [-1, hullFlankPt(-25.8, 5.95, 0.24), hullFlankPt(-20.6, 5.55, 0.24), hullFlankPt(-31.2, 0.55, 0.24), hullFlankPt(-26.2, 0.55, 0.24)],
+    [1, hullFlankPt(-25.8, 5.95, 0.24), hullFlankPt(-20.6, 5.55, 0.24), hullFlankPt(-31.2, 0.55, 0.24), hullFlankPt(-26.2, 0.55, 0.24)],
+    [-1, hullFlankPt(10.5, 4.35, 0.24), hullFlankPt(15.2, 4.25, 0.24), hullFlankPt(7.2, 0.55, 0.24), hullFlankPt(11.8, 0.55, 0.24)],
+    [1, hullFlankPt(10.5, 4.35, 0.24), hullFlankPt(15.2, 4.25, 0.24), hullFlankPt(7.2, 0.55, 0.24), hullFlankPt(11.8, 0.55, 0.24)]
+  ];
+  for (let i = 0; i < bowStripes.length; i++) {
+    const [side, pf, pa, bf, ba] = bowStripes[i];
+    parts.push(prepareMergePart(THREE, trackTmp(buildHullStripeGeometry(THREE, side, pf, pa, bf, ba)), { color: COL_RED_STRIPE }));
+  }
+
+  // Dark slate deck plates + raised forecastle deck step
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(9.6, 0.5, 22.0)), { color: COL_DECK, pos: [0, 5.55, -18.5], rot: [0.085, 0, 0] }));
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(12.2, 0.5, 44.0)), { color: COL_DECK, pos: [0, 4.65, 11.0] }));
+
+  // Stern helipad ring
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.RingGeometry(3.4, 4.4, 24)), { color: COL_WHITE, pos: [0, 4.78, 25.5], rot: [-Math.PI / 2, 0, 0] }));
+
+  // Multi-tier bridge superstructure & hangar
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(9.6, 3.8, 22.0)), { color: COL_UPPER, pos: [0, 6.75, 1.0] }));
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(8.8, 3.6, 8.6)), { color: COL_UPPER, pos: [0, 6.5, 12.2] }));
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(5.2, 2.7, 0.4)), { color: COL_WATERLINE, pos: [0, 6.1, 16.32] }));
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(8.2, 3.4, 9.2)), { color: COL_UPPER, pos: [0, 9.75, -6.5] }));
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(9.4, 2.3, 6.8)), { color: COL_UPPER, pos: [0, 12.35, -7.2] }));
+
+  // Bridge wraparound dark sapphire glass windows
+  const winSideGeo = trackTmp(new THREE.BoxGeometry(0.35, 1.05, 4.8));
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(7.9, 1.05, 0.35)), { color: COL_WINDOW, pos: [0, 12.45, -10.55] }));
+  parts.push(prepareMergePart(THREE, winSideGeo, { color: COL_WINDOW, pos: [-4.35, 12.45, -7.4] }));
+  parts.push(prepareMergePart(THREE, winSideGeo, { color: COL_WINDOW, pos: [4.35, 12.45, -7.4] }));
+
+  // Nav lights (port red / stbd green)
+  const navGeo = trackTmp(new THREE.SphereGeometry(0.45, 8, 8));
+  parts.push(prepareMergePart(THREE, navGeo, { color: COL_NAV_RED, pos: [-5.6, 13.0, -7.2] }));
+  parts.push(prepareMergePart(THREE, navGeo, { color: COL_NAV_GREEN, pos: [5.6, 13.0, -7.2] }));
+
+  // Angled naval smokestack funnel + charcoal exhaust cap
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(4.4, 5.4, 6.4)), { color: COL_UPPER, pos: [0, 11.4, 3.8], rot: [0.14, 0, 0] }));
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(4.7, 1.1, 6.7)), { color: COL_GUNMETAL, pos: [0, 14.3, 4.2], rot: [0.14, 0, 0] }));
+
+  // Compact naval lattice radar mast (base at [0, 12.05, -4.5], peak strictly <= 15.5m world Y!)
+  const mastY = 12.05;
+  const mastZ = -4.5;
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.CylinderGeometry(0.38, 0.85, 10.8, 8)), {
+    color: COL_GUNMETAL,
+    pos: [0, mastY + 1.95, mastZ],
+    scale: [1.0, 0.36, 1.0]
+  }));
+
+  const mastLegGeo = trackTmp(new THREE.CylinderGeometry(0.18, 0.24, 9.2, 6));
+  const strutOffsets = [
+    [-1.4, -1.2],
+    [1.4, -1.2],
+    [-1.4, 1.2],
+    [1.4, 1.2]
+  ];
+  for (let i = 0; i < 4; i++) {
+    const [sx, sz] = strutOffsets[i];
+    parts.push(prepareMergePart(THREE, mastLegGeo, {
+      color: COL_GUNMETAL,
+      pos: [sx * 0.52, mastY + 1.55, mastZ + sz * 0.52],
+      rot: [sz > 0 ? -0.15 : 0.15, 0, sx > 0 ? 0.18 : -0.18],
+      scale: [1.0, 0.36, 1.0]
+    }));
+  }
+
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(8.2, 0.35, 0.45)), { color: COL_UPPER, pos: [0, mastY + 2.05, mastZ] }));
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(5.4, 0.32, 0.4)), { color: COL_UPPER, pos: [0, mastY + 3.05, mastZ] }));
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(5.2, 0.55, 0.85)), { color: COL_WHITE, pos: [0, mastY + 3.55, mastZ], rot: [0, 0.38, 0] }));
+  parts.push(prepareMergePart(THREE, trackTmp(new THREE.SphereGeometry(1.5, 12, 10)), { color: COL_WHITE, pos: [0, mastY + 1.15, mastZ + 3.2] }));
+  // Mast tip beacon at local Y = 15.97 (+ 0.52 radius = 16.49 -> max world Y <= 15.4m!)
+  parts.push(prepareMergePart(THREE, navGeo, { color: COL_NAV_RED, pos: [0, mastY + 3.92, mastZ], scale: [1.15, 1.15, 1.15] }));
+
+  // Aft twin gun turret baked cleanly into static superstructure (reduces per-ship draw calls)
+  parts.push(prepareMergePart(THREE, turretMergedGeo, { pos: [0, 5.2, 19.0], rot: [0, Math.PI, 0], preserveColor: true }));
+
+  const merged = mergeAndDisposeParts(parts);
+  for (let i = 0; i < tempGeos.length; i++) {
+    tempGeos[i].dispose();
+  }
+  return merged;
+}
+
+/**
+ * Builds the merged stylized grey-white & crimson enemy fighter airframe in 1 single geometry.
+ */
+function buildMergedFighterAirframeGeometry(THREE) {
+  const tempGeos = [];
+  const trackTmp = (g) => {
+    tempGeos.push(g);
+    return g;
+  };
+  const COL_BODY = 0xe1e8ef;
+  const COL_TRIM = 0x333f4d;
+  const COL_RED = 0xe5302a;
+  const COL_CANOPY = 0x0b1c30;
+
+  const tipGeo = trackTmp(new THREE.BoxGeometry(1.2, 0.32, 2.2));
+  const finGeo = trackTmp(new THREE.BoxGeometry(0.26, 2.65, 2.4));
+  const intakeGeo = trackTmp(new THREE.BoxGeometry(0.85, 0.92, 4.2));
+
+  const parts = [
+    prepareMergePart(THREE, trackTmp(new THREE.CylinderGeometry(0.75, 1.18, 12.2, 12)), { color: COL_BODY, rot: [Math.PI / 2, 0, 0] }),
+    prepareMergePart(THREE, trackTmp(new THREE.ConeGeometry(0.76, 3.6, 12)), { color: COL_RED, pos: [0, 0, -6.7], rot: [-Math.PI / 2, 0, 0] }),
+    prepareMergePart(THREE, trackTmp(new THREE.BoxGeometry(1.25, 0.72, 7.6)), { color: COL_TRIM, pos: [0, 0.72, 0.2] }),
+    prepareMergePart(THREE, trackTmp(new THREE.SphereGeometry(0.88, 14, 10)), { color: COL_CANOPY, pos: [0, 0.92, -2.5], scale: [0.85, 0.72, 2.25] }),
+    prepareMergePart(THREE, trackTmp(buildSweptWingGeometry(THREE, -1, 4.8, 1.7, 6.1, 3.1, 0.26)), { color: COL_BODY, pos: [-0.9, -0.05, 0.9] }),
+    prepareMergePart(THREE, trackTmp(buildSweptWingGeometry(THREE, 1, 4.8, 1.7, 6.1, 3.1, 0.26)), { color: COL_BODY, pos: [0.9, -0.05, 0.9] }),
+    prepareMergePart(THREE, tipGeo, { color: COL_RED, pos: [-6.4, -0.02, 4.1], rot: [0, 0.42, 0] }),
+    prepareMergePart(THREE, tipGeo, { color: COL_RED, pos: [6.4, -0.02, 4.1], rot: [0, -0.42, 0] }),
+    prepareMergePart(THREE, trackTmp(buildSweptWingGeometry(THREE, -1, 2.4, 0.9, 2.9, 1.35, 0.18)), { color: COL_BODY, pos: [-1.1, -0.05, 5.2] }),
+    prepareMergePart(THREE, trackTmp(buildSweptWingGeometry(THREE, 1, 2.4, 0.9, 2.9, 1.35, 0.18)), { color: COL_BODY, pos: [1.1, -0.05, 5.2] }),
+    prepareMergePart(THREE, finGeo, { color: COL_RED, pos: [-1.55, 1.35, 5.0], rot: [0, 0, 0.34] }),
+    prepareMergePart(THREE, finGeo, { color: COL_RED, pos: [1.55, 1.35, 5.0], rot: [0, 0, -0.34] }),
+    prepareMergePart(THREE, intakeGeo, { color: COL_TRIM, pos: [-1.32, -0.25, -1.6] }),
+    prepareMergePart(THREE, intakeGeo, { color: COL_TRIM, pos: [1.32, -0.25, -1.6] })
+  ];
+
+  const merged = mergeAndDisposeParts(parts);
+  for (let i = 0; i < tempGeos.length; i++) {
+    tempGeos[i].dispose();
+  }
+  return merged;
+}
+
+/**
+ * Merged twin enemy fighter afterburner cones + hot nozzle throat glow bulbs (1 single draw call!).
+ */
+function buildMergedFighterAfterburnersGeometry(THREE) {
+  const coneGeo = new THREE.ConeGeometry(0.68, 5.8, 10);
+  const bulbGeo = new THREE.SphereGeometry(0.95, 8, 6);
+  const parts = [
+    prepareMergePart(THREE, coneGeo, { pos: [-0.62, 0.0, 9.2], rot: [Math.PI / 2, 0, 0] }),
+    prepareMergePart(THREE, coneGeo, { pos: [0.62, 0.0, 9.2], rot: [Math.PI / 2, 0, 0] }),
+    prepareMergePart(THREE, bulbGeo, { pos: [-0.62, 0.0, 6.45], scale: [0.95, 0.95, 1.2], pinUvY: 0.05 }),
+    prepareMergePart(THREE, bulbGeo, { pos: [0.62, 0.0, 6.45], scale: [0.95, 0.95, 1.2], pinUvY: 0.05 })
+  ];
+  coneGeo.dispose();
+  bulbGeo.dispose();
+  return mergeAndDisposeParts(parts);
+}
+
+/**
+ * Merged homing missile airframe (body + crimson nose + gold seeker collar + cruciform tail fins).
+ */
+function buildMergedMissileBodyGeometry(THREE) {
+  const body = new THREE.CylinderGeometry(0.32, 0.38, 4.0, 10);
+  const nose = new THREE.ConeGeometry(0.33, 1.25, 10);
+  const collar = new THREE.CylinderGeometry(0.39, 0.39, 0.42, 10);
+  const fin = new THREE.BoxGeometry(1.45, 0.08, 0.85);
+  const parts = [
+    prepareMergePart(THREE, body, { color: 0xf4f7fb, rot: [Math.PI / 2, 0, 0] }),
+    prepareMergePart(THREE, nose, { color: 0xf02b24, pos: [0, 0, -2.55], rot: [-Math.PI / 2, 0, 0] }),
+    prepareMergePart(THREE, collar, { color: 0xffc82e, pos: [0, 0, -1.2], rot: [Math.PI / 2, 0, 0] }),
+    prepareMergePart(THREE, fin, { color: 0xf02b24, pos: [0, 0, 1.5] }),
+    prepareMergePart(THREE, fin, { color: 0xf02b24, pos: [0, 0, 1.5], rot: [0, 0, Math.PI / 2] })
+  ];
+  body.dispose();
+  nose.dispose();
+  collar.dispose();
+  fin.dispose();
+  return mergeAndDisposeParts(parts);
+}
+
+/**
+ * Merged missile exhaust plume cone + hot white-gold nozzle flare core (1 draw call, zero extra sprite!).
+ */
+function buildMergedMissileFlameGeometry(THREE) {
+  const cone = new THREE.ConeGeometry(0.55, 6.4, 8);
+  const throat = new THREE.SphereGeometry(0.88, 8, 6);
+  const parts = [
+    prepareMergePart(THREE, cone, { pos: [0, 0, 5.1], rot: [Math.PI / 2, 0, 0] }),
+    prepareMergePart(THREE, throat, { pos: [0, 0, 2.05], scale: [1.0, 1.0, 1.35], pinUvY: 0.03 })
+  ];
+  cone.dispose();
+  throat.dispose();
+  return mergeAndDisposeParts(parts);
+}
+
+/**
+ * Lean GLSL Kelvin V-wake + crisp dark hull contact shadow silhouette material (zero extra draw calls).
+ */
+function createVWakeShaderMaterial(THREE, timeUniform) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      varying vec2 vUv;
+      void main() {
+        float xCentered = abs(vUv.x - 0.5) * 2.0;
+        float v = vUv.y;
+
+        // Crisp outer Kelvin V-wake crest line riding cleanly above sapphire waves
+        float waveWobble = sin(v * 22.0 - uTime * 6.2 + xCentered * 5.0) * 0.05;
+        float armTarget = 0.64 + v * 0.18 + waveWobble;
+        float outerArm = 1.0 - smoothstep(0.05, 0.28, abs(xCentered - armTarget));
+
+        // Secondary inner frothy chevron wake + crisp hull waterline foam collar
+        float innerTarget = 0.30 + v * 0.14 - waveWobble * 0.7;
+        float innerArm = (1.0 - smoothstep(0.04, 0.28, abs(xCentered - innerTarget))) * 0.75;
+        float hullCollar = (1.0 - smoothstep(0.18, 0.72, xCentered))
+          * (1.0 - smoothstep(0.30, 0.52, v)) * 0.95;
+
+        // Center propeller whitewash churn behind stern
+        float propWash = (1.0 - smoothstep(0.08, 0.48, xCentered))
+          * smoothstep(0.28, 0.44, v) * 0.88;
+
+        // Animated lacy ripple breakup
+        float rippleA = sin(v * 38.0 - uTime * 8.8 + xCentered * 14.0) * 0.5 + 0.5;
+        float rippleB = cos(v * 26.0 - uTime * 5.4 - xCentered * 18.0) * 0.5 + 0.5;
+        float froth = mix(0.72, 1.0, rippleA * 0.6 + rippleB * 0.4);
+
+        float bowFade = smoothstep(0.0, 0.05, v);
+        float tailFade = 1.0 - smoothstep(0.52, 0.99, v);
+        float edgeClip = 1.0 - smoothstep(0.88, 1.0, xCentered);
+
+        float foamMask = clamp(outerArm + innerArm + hullCollar + propWash, 0.0, 1.0);
+        float foamAlpha = foamMask * froth * bowFade * tailFade * edgeClip * 0.96;
+
+        // Crisp dark navy contact silhouette under & immediately flanking hull (zero shadow-map cost!)
+        float shadowBand = (1.0 - smoothstep(0.16, 0.52, xCentered))
+          * smoothstep(0.01, 0.07, v)
+          * (1.0 - smoothstep(0.34, 0.46, v)) * 0.58;
+
+        vec3 aquaTint = vec3(0.745, 0.965, 1.0);
+        vec3 whiteCrest = vec3(1.0, 1.0, 1.0);
+        vec3 foamCol = mix(aquaTint, whiteCrest, smoothstep(0.12, 0.62, outerArm + hullCollar + propWash));
+        vec3 shadowCol = vec3(0.025, 0.095, 0.185);
+
+        float totalAlpha = clamp(max(foamAlpha, shadowBand), 0.0, 1.0);
+        float foamWeight = foamAlpha / max(totalAlpha, 0.001);
+        vec3 finalCol = mix(shadowCol, foamCol, clamp(foamWeight * 1.15, 0.0, 1.0));
+
+        if (totalAlpha < 0.01) discard;
+        gl_FragColor = vec4(finalCol, totalAlpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+}
+
+/**
+ * Lean GLSL dynamic surging white bow-spray plume material.
+ */
+function createBowSprayShaderMaterial(THREE, timeUniform) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      varying vec2 vUv;
+      void main() {
+        float u = vUv.x;
+        float v = vUv.y;
+
+        float burstA = sin(u * 18.0 - uTime * 9.5 + v * 8.0) * 0.5 + 0.5;
+        float burstB = cos(u * 28.0 - uTime * 12.0 - v * 11.0) * 0.5 + 0.5;
+        float foam = burstA * 0.55 + burstB * 0.45;
+
+        float edgeU = smoothstep(0.0, 0.10, u) * (1.0 - smoothstep(0.68, 1.0, u));
+        float edgeV = smoothstep(0.0, 0.12, v) * (1.0 - smoothstep(0.66, 0.99, v));
+        float alpha = clamp(edgeU * edgeV * (foam * 0.85 + 0.52), 0.0, 1.0);
+
+        vec3 col = mix(vec3(0.894, 0.984, 1.0), vec3(1.0, 1.0, 1.0), smoothstep(0.16, 0.62, v));
+        if (alpha < 0.01) discard;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+}
+
+/**
+ * Lean GLSL additive glowing flame plume material (afterburners + missile exhaust).
+ */
+function createFlameShaderMaterial(THREE, timeUniform, innerHex, outerHex) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: timeUniform,
+      uInnerColor: { value: new THREE.Color(innerHex) },
+      uOuterColor: { value: new THREE.Color(outerHex) }
+    },
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime;
+      uniform vec3 uInnerColor;
+      uniform vec3 uOuterColor;
+      varying vec2 vUv;
+      void main() {
+        float flicker = sin(uTime * 38.0 + vUv.y * 16.0) * 0.14 + 0.86;
+        float core = pow(1.0 - clamp(vUv.y, 0.0, 1.0), 1.45);
+        vec3 col = mix(uOuterColor, uInnerColor, clamp(core * 1.35, 0.0, 1.0));
+        float alpha = clamp(core * flicker * 1.15, 0.0, 1.0);
+        if (alpha < 0.01) discard;
+        gl_FragColor = vec4(col * alpha, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide
+  });
+}
+
+/**
+ * Lean GLSL white curved wingtip contrail ribbon material (all 5 fighters share 1 single draw call!).
+ */
+function createContrailShaderMaterial(THREE) {
+  return new THREE.ShaderMaterial({
+    vertexShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      varying vec2 vUv;
+      void main() {
+        float crossFade = 1.0 - abs(vUv.x - 0.5) * 2.0;
+        float softEdge = pow(clamp(crossFade, 0.0, 1.0), 1.75);
+        float lengthFade = (1.0 - smoothstep(0.08, 0.96, vUv.y)) * smoothstep(0.0, 0.08, vUv.y);
+        vec3 col = mix(vec3(0.847, 0.937, 1.0), vec3(1.0, 1.0, 1.0), smoothstep(0.2, 0.88, softEdge));
+        float alpha = softEdge * lengthFade * 0.62;
+        if (alpha < 0.01) discard;
+        gl_FragColor = vec4(col, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+}
+
+/**
+ * Smooth continuous billowing white cotton missile smoke ribbon ShaderMaterial.
+ * Uses world-space distance UV scrolling + organic scalloped edges so trails NEVER look polka-dotted!
+ */
+function createMissileSmokeShaderMaterial(THREE, smokeTex) {
+  const hasTex = Boolean(smokeTex);
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uMap: { value: smokeTex || null },
+      uHasMap: { value: hasTex ? 1.0 : 0.0 },
+      uFade: { value: 1.0 }
+    },
+    vertexShader: /* glsl */ `
+      attribute float aProgress;
+      attribute float aWorldDist;
+      varying vec2 vUv;
+      varying float vProgress;
+      varying float vWorldDist;
+      void main() {
+        vUv = uv;
+        vProgress = aProgress;
+        vWorldDist = aWorldDist;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform sampler2D uMap;
+      uniform float uHasMap;
+      uniform float uFade;
+      varying vec2 vUv;
+      varying float vProgress;
+      varying float vWorldDist;
+      void main() {
+        float t = clamp(vProgress, 0.0, 1.0);
+        float xNorm = abs(vUv.x - 0.5) * 2.0;
+
+        // Organic billowing cumulus edge modulation locked to world distance (zero swimming, zero polka dots!)
+        float billowA = sin(vWorldDist * 0.145) * 0.11 + cos(vWorldDist * 0.27 + 1.4) * 0.06;
+        float billowB = sin(vWorldDist * 0.39 - 0.7) * 0.05;
+        float edgeMod = clamp(xNorm - (billowA + billowB) * (0.28 + t * 0.72), 0.0, 1.25);
+
+        // Continuous volumetric cylinder core with soft feathery billowing outer contour
+        float coreAlpha = 1.0 - smoothstep(0.24, 0.98, edgeMod);
+
+        // Optional dual-phase cotton texture enrichment (safe with ClampToEdgeWrapping!)
+        float cottonBoost = 1.0;
+        if (uHasMap > 0.5) {
+          vec2 uvA = vec2(clamp(vUv.x, 0.04, 0.96), fract(vWorldDist * 0.022));
+          vec2 uvB = vec2(clamp(vUv.x, 0.04, 0.96), fract(vWorldDist * 0.022 + 0.5));
+          float tA = texture2D(uMap, uvA).a;
+          float tB = texture2D(uMap, uvB).a;
+          float cotton = mix(tA, tB, abs(uvA.y - 0.5) * 2.0);
+          // Blend subtly so alpha never pinches to zero between puffs
+          cottonBoost = mix(0.76, 1.18, clamp(cotton * 1.15, 0.0, 1.0));
+        }
+
+        // Smooth head-to-tail opacity envelope
+        float headFade = smoothstep(0.0, 0.03, t);
+        float tailFade = 1.0 - smoothstep(0.38, 1.0, t);
+        float alpha = clamp(coreAlpha * cottonBoost, 0.0, 1.0) * headFade * tailFade * uFade * 0.92;
+        if (alpha < 0.01) discard;
+
+        // Warm white-gold glow behind missile exhaust nozzle -> sunlit pure white -> soft cloud-blue rim
+        float heatGlow = smoothstep(0.16, 0.0, t);
+        vec3 goldHot = vec3(1.0, 0.87, 0.54);
+        vec3 pureWhite = vec3(0.995, 0.995, 1.0);
+        vec3 coolRim = vec3(0.77, 0.85, 0.94);
+
+        vec3 cloudCol = mix(pureWhite, coolRim, smoothstep(0.28, 0.95, xNorm) * (0.35 + t * 0.55));
+        vec3 finalCol = mix(cloudCol, goldHot, heatGlow * 0.85);
+
+        gl_FragColor = vec4(finalCol, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide
+  });
+}
+
+/**
+ * Shared single-draw-call contrail geometry manager for ALL 5 enemy fighters (10 wingtip strips -> 1 Mesh!).
+ */
+function createSharedContrailSystem(THREE, scene, mat) {
+  const numStrips = MAX_FIGHTERS * 2;
+  const n = CONTRAIL_POINTS;
+  const vertsPerStrip = n * 2;
+  const trisPerStrip = (n - 1) * 2;
+
+  const positions = new Float32Array(numStrips * vertsPerStrip * 3);
+  const normals = new Float32Array(numStrips * vertsPerStrip * 3);
+  const uvs = new Float32Array(numStrips * vertsPerStrip * 2);
+  const indices = [];
+
+  for (let s = 0; s < numStrips; s++) {
+    const vBase = s * vertsPerStrip;
+    for (let i = 0; i < n; i++) {
+      const v = i / (n - 1);
+      const uOff = (vBase + i * 2) * 2;
+      uvs[uOff + 0] = 0;
+      uvs[uOff + 1] = v;
+      uvs[uOff + 2] = 1;
+      uvs[uOff + 3] = v;
+
+      const nOff = (vBase + i * 2) * 3;
+      normals[nOff + 1] = 1;
+      normals[nOff + 4] = 1;
+
+      if (i < n - 1) {
+        const a = vBase + i * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        indices.push(a, c, b, b, c, d);
+      }
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  const posAttr = new THREE.BufferAttribute(positions, 3);
+  posAttr.setUsage(THREE.DynamicDrawUsage);
+  geo.setAttribute('position', posAttr);
+  geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setIndex(indices);
+
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.name = 'enemy_contrails_merged';
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.frustumCulled = false;
+  mesh.renderOrder = 2;
+  scene.add(mesh);
+
+  const histories = [];
+  const initialized = new Uint8Array(numStrips);
+  for (let s = 0; s < numStrips; s++) {
+    const arr = [];
+    for (let i = 0; i < n; i++) arr.push({ x: 0, y: 0, z: 0 });
+    histories.push(arr);
+  }
+
+  let dirty = false;
+
+  function resetStrip(stripIdx, x, y, z, backX, backY, backZ) {
+    const hist = histories[stripIdx];
+    for (let i = 0; i < n; i++) {
+      hist[i].x = x + backX * i * 5.5;
+      hist[i].y = y + backY * i * 5.5;
+      hist[i].z = z + backZ * i * 5.5;
+    }
+    initialized[stripIdx] = 1;
+    dirty = true;
+  }
+
+  function pushStrip(stripIdx, x, y, z, rightX, rightY, rightZ, halfWidth = 0.34) {
+    if (!initialized[stripIdx]) {
+      resetStrip(stripIdx, x, y, z, 0, 0, 1);
+    }
+    const hist = histories[stripIdx];
+    for (let i = n - 1; i > 0; i--) {
+      hist[i].x = hist[i - 1].x;
+      hist[i].y = hist[i - 1].y;
+      hist[i].z = hist[i - 1].z;
+    }
+    hist[0].x = x;
+    hist[0].y = y;
+    hist[0].z = z;
+
+    const pBase = stripIdx * vertsPerStrip * 3;
+    for (let i = 0; i < n; i++) {
+      const t = i / (n - 1);
+      const w = halfWidth * (0.55 + t * 1.45);
+      const px = hist[i].x;
+      const py = hist[i].y;
+      const pz = hist[i].z;
+      const idx = pBase + i * 6;
+      positions[idx + 0] = px - rightX * w;
+      positions[idx + 1] = py - rightY * w;
+      positions[idx + 2] = pz - rightZ * w;
+      positions[idx + 3] = px + rightX * w;
+      positions[idx + 4] = py + rightY * w;
+      positions[idx + 5] = pz + rightZ * w;
+    }
+    dirty = true;
+  }
+
+  function hideStrip(stripIdx) {
+    initialized[stripIdx] = 0;
+    const pBase = stripIdx * vertsPerStrip * 3;
+    for (let i = 0; i < vertsPerStrip; i++) {
+      const idx = pBase + i * 3;
+      positions[idx + 0] = 0;
+      positions[idx + 1] = -9999;
+      positions[idx + 2] = 0;
+    }
+    dirty = true;
+  }
+
+  function flush() {
+    if (dirty) {
+      posAttr.needsUpdate = true;
+      dirty = false;
+    }
+  }
+
+  function dispose() {
+    scene.remove(mesh);
+    geo.dispose();
+  }
+
+  // Initialize hidden
+  for (let s = 0; s < numStrips; s++) hideStrip(s);
+  flush();
+
+  return { mesh, resetStrip, pushStrip, hideStrip, flush, dispose };
+}
+
+/**
+ * Dynamic camera-facing billowing white cotton smoke ribbon attached to a homing missile (1 draw call!).
+ */
+function createMissileSmokeRibbon(THREE, parentGroup, smokeTex) {
+  const n = MISSILE_TRAIL_POINTS;
+  const positions = new Float32Array(n * 2 * 3);
+  const normals = new Float32Array(n * 2 * 3);
+  const uvs = new Float32Array(n * 2 * 2);
+  const progress = new Float32Array(n * 2);
+  const worldDist = new Float32Array(n * 2);
+  const indices = [];
+
+  for (let i = 0; i < n; i++) {
+    uvs[i * 4 + 0] = 0;
+    uvs[i * 4 + 1] = 0;
+    uvs[i * 4 + 2] = 1;
+    uvs[i * 4 + 3] = 0;
+    normals[i * 6 + 1] = 1;
+    normals[i * 6 + 4] = 1;
+    if (i < n - 1) {
+      const a = i * 2;
+      const b = a + 1;
+      const c = a + 2;
+      const d = a + 3;
+      indices.push(a, c, b, b, c, d);
+    }
+  }
+
+  const geo = new THREE.BufferGeometry();
+  const posAttr = new THREE.BufferAttribute(positions, 3);
+  const progAttr = new THREE.BufferAttribute(progress, 1);
+  const distAttr = new THREE.BufferAttribute(worldDist, 1);
+  posAttr.setUsage(THREE.DynamicDrawUsage);
+  progAttr.setUsage(THREE.DynamicDrawUsage);
+  distAttr.setUsage(THREE.DynamicDrawUsage);
+
+  geo.setAttribute('position', posAttr);
+  geo.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
+  geo.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  geo.setAttribute('aProgress', progAttr);
+  geo.setAttribute('aWorldDist', distAttr);
+  geo.setIndex(indices);
+
+  const mat = createMissileSmokeShaderMaterial(THREE, smokeTex);
+  const mesh = new THREE.Mesh(geo, mat);
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
+  mesh.frustumCulled = false;
+  mesh.visible = false;
+  mesh.renderOrder = 5;
+  parentGroup.add(mesh);
+
+  const history = [];
+  for (let i = 0; i < n; i++) {
+    history.push({ x: 0, y: 0, z: 0, dist: 0 });
+  }
+  let count = 0;
+  let totalDist = 0;
+
+  function resetAt(x, y, z) {
+    totalDist = 0;
+    count = 2;
+    for (let i = 0; i < n; i++) {
+      history[i].x = x;
+      history[i].y = y;
+      history[i].z = z;
+      history[i].dist = 0;
+    }
+    mat.uniforms.uFade.value = 1.0;
+    mesh.visible = true;
+  }
+
+  function pushPoint(x, y, z) {
+    const dx = x - history[0].x;
+    const dy = y - history[0].y;
+    const dz = z - history[0].z;
+    const segLen = Math.hypot(dx, dy, dz);
+    totalDist += segLen;
+
+    // Sample a new spine node when the missile advances, keeping head glued directly to nozzle
+    if (count < n) count++;
+    if (segLen >= 7.0) {
+      for (let i = n - 1; i > 0; i--) {
+        history[i].x = history[i - 1].x;
+        history[i].y = history[i - 1].y;
+        history[i].z = history[i - 1].z;
+        history[i].dist = history[i - 1].dist;
+      }
+      history[0].x = x;
+      history[0].y = y;
+      history[0].z = z;
+      history[0].dist = totalDist;
+    } else {
+      history[0].x = x;
+      history[0].y = y;
+      history[0].z = z;
+      history[0].dist = totalDist;
+    }
+  }
+
+  function rebuildMesh(camX, camY, camZ, fade = 1.0) {
+    if (count < 2) return;
+    mat.uniforms.uFade.value = fade;
+
+    const denom = Math.max(1, count - 1);
+    for (let i = 0; i < n; i++) {
+      const idxNode = Math.min(i, count - 1);
+      const p = history[idxNode];
+      const pPrev = history[Math.max(0, idxNode - 1)];
+      const pNext = history[Math.min(count - 1, idxNode + 1)];
+
+      let tx = pPrev.x - pNext.x;
+      let ty = pPrev.y - pNext.y;
+      let tz = pPrev.z - pNext.z;
+      const tLen = Math.hypot(tx, ty, tz);
+      if (tLen > 1e-4) {
+        tx /= tLen;
+        ty /= tLen;
+        tz /= tLen;
+      } else {
+        tx = 0;
+        ty = 0;
+        tz = -1;
+      }
+
+      let vx = camX - p.x;
+      let vy = camY - p.y;
+      let vz = camZ - p.z;
+      const vLen = Math.hypot(vx, vy, vz) || 1;
+      vx /= vLen;
+      vy /= vLen;
+      vz /= vLen;
+
+      // Cross(tangent, viewDir) for camera-facing billowing ribbon
+      let sx = ty * vz - tz * vy;
+      let sy = tz * vx - tx * vz;
+      let sz = tx * vy - ty * vx;
+      const sLen = Math.hypot(sx, sy, sz);
+      if (sLen > 1e-4) {
+        sx /= sLen;
+        sy /= sLen;
+        sz /= sLen;
+      } else {
+        sx = 1;
+        sy = 0;
+        sz = 0;
+      }
+
+      const t = i / denom;
+      const clampedT = clampVal(t, 0, 1);
+      // Lush tapered profile: crisp 0.9m throat behind nozzle -> billows to ~4.6m-6.4m white cotton arc!
+      const halfWidth = 0.92 + Math.pow(clampedT, 0.52) * 3.85 + clampedT * clampedT * 1.65;
+
+      const vIdx = i * 6;
+      positions[vIdx + 0] = p.x - sx * halfWidth;
+      positions[vIdx + 1] = p.y - sy * halfWidth;
+      positions[vIdx + 2] = p.z - sz * halfWidth;
+      positions[vIdx + 3] = p.x + sx * halfWidth;
+      positions[vIdx + 4] = p.y + sy * halfWidth;
+      positions[vIdx + 5] = p.z + sz * halfWidth;
+
+      progress[i * 2 + 0] = clampedT;
+      progress[i * 2 + 1] = clampedT;
+
+      const wd = p.dist;
+      worldDist[i * 2 + 0] = wd;
+      worldDist[i * 2 + 1] = wd;
+    }
+
+    posAttr.needsUpdate = true;
+    progAttr.needsUpdate = true;
+    distAttr.needsUpdate = true;
+    mesh.visible = true;
+  }
+
+  function hide() {
+    mesh.visible = false;
+    count = 0;
+  }
+
+  function dispose() {
+    parentGroup.remove(mesh);
+    geo.dispose();
+    mat.dispose();
+  }
+
+  return { mesh, resetAt, pushPoint, rebuildMesh, hide, dispose };
+}
+
+/**
+ * Builds a lean merged stylized battleship-grey naval destroyer (5 draw calls total!):
+ *  1. Sculpted hull (warshipHullMap)
+ *  2. Merged superstructure/decks/waterline/crimson bow stripes/bridge/funnel/mast/radome/helipad/aft-turret
+ *  3. Rotating merged twin forward gun turret
+ *  4. Merged port+stbd dynamic white bow spray wings
+ *  5. Kelvin V-wake foam ribbon w/ crisp dark hull contact silhouette
+ */
+function buildDestroyerRig(THREE, mats, sharedGeos, id) {
+  const root = new THREE.Group();
+  root.name = `enemy_destroyer_${id}`;
+
+  const bodyTilt = new THREE.Group();
+  root.add(bodyTilt);
+
+  const hull = new THREE.Mesh(sharedGeos.shipHull, mats.hull);
+  hull.castShadow = false;
+  hull.receiveShadow = false;
+  bodyTilt.add(hull);
+
+  const superstructure = new THREE.Mesh(sharedGeos.shipSuper, mats.shipSuper);
+  superstructure.castShadow = false;
+  superstructure.receiveShadow = false;
+  bodyTilt.add(superstructure);
+
+  // Rotating twin forward gun turret (aims toward approaching player jet!)
+  const foreTurretMesh = new THREE.Mesh(sharedGeos.shipTurret, mats.shipSuper);
+  foreTurretMesh.position.set(0, 6.2, -19.5);
+  foreTurretMesh.castShadow = false;
+  foreTurretMesh.receiveShadow = false;
+  bodyTilt.add(foreTurretMesh);
+
+  const muzzleTip = new THREE.Object3D();
+  muzzleTip.position.set(0, 0.55 + 8.8 * Math.sin(0.24), -1.6 - 8.8 * Math.cos(0.24));
+  foreTurretMesh.add(muzzleTip);
+
+  // Merged dynamic white bow spray wings (1 draw call!)
+  const bowSpray = new THREE.Mesh(sharedGeos.shipBowSpray, mats.bowSpray);
+  bowSpray.castShadow = false;
+  bowSpray.receiveShadow = false;
+  bowSpray.renderOrder = 4;
+  root.add(bowSpray);
+
+  // Wide trailing Kelvin V-wake foam + dark water contact shadow (1 draw call!)
+  const vWake = new THREE.Mesh(sharedGeos.vWake, mats.vWake);
+  vWake.castShadow = false;
+  vWake.receiveShadow = false;
+  vWake.renderOrder = 3;
+  root.add(vWake);
+
+  // Persistent fiery deck-hit flame (hidden until ship takes damage -> 0 dc when undamaged!)
+  const deckFire = new THREE.Sprite(mats.fireSprite);
+  deckFire.position.set(0, 8.8, -14.5);
+  deckFire.scale.set(16, 16, 1);
+  deckFire.visible = false;
+  bodyTilt.add(deckFire);
+
+  return {
+    root,
+    bodyTilt,
+    foreTurret: { tGroup: foreTurretMesh, muzzleTip },
+    bowSpray,
+    vWake,
+    deckFire
+  };
+}
+
+/**
+ * Builds a sleek merged stylized grey-white & crimson enemy fighter jet (2 draw calls + shared contrail!).
+ */
+function buildEnemyFighterRig(THREE, mats, sharedGeos, id) {
+  const root = new THREE.Group();
+  root.name = `enemy_fighter_${id}`;
+
+  const airframe = new THREE.Mesh(sharedGeos.fighterAirframe, mats.fighterAirframe);
+  airframe.castShadow = false;
+  airframe.receiveShadow = false;
+  root.add(airframe);
+
+  const afterburners = new THREE.Mesh(sharedGeos.fighterAfterburners, mats.enemyFlame);
+  afterburners.castShadow = false;
+  afterburners.receiveShadow = false;
+  root.add(afterburners);
+
+  return { root, airframe, afterburners };
+}
+
+/**
+ * Builds the combat subsystem: pure native Three.js + mergeGeometries pooled naval destroyers,
+ * banking enemy fighters w/ shared single-draw-call contrails, auto-lock crosshair targeting,
+ * curving homing missiles w/ continuous white cotton smoke ribbons, and instanced enemy flak!
+ */
+export function createCombat(THREE, scene, textures = {}, track, config = {}) {
+  const worldCfg = config.WORLD || config;
+  const baseSpeed = worldCfg.BASE_SPEED || 900;
+  const baseHalfWidth = worldCfg.BASE_HALF_WIDTH || 195;
+
+  const combatGroup = new THREE.Group();
+  combatGroup.name = 'combat_system';
+  scene.add(combatGroup);
+
+  const softTex = textures.softParticle || makeFallbackSoftTex(THREE);
+  const smokeCottonTex = textures.smokeCottonTex || textures.softParticle || softTex;
+  const ownedTextures = [];
+  if (!textures.softParticle && softTex) ownedTextures.push(softTex);
+
+  // Single shared time uniform powering all wakes, bow spray, and exhaust flames
+  const timeUniform = { value: 0 };
+
+  // Pure native Three.js materials
+  const mats = {
+    hull: new THREE.MeshStandardMaterial({
+      color: textures.warshipHullMap ? 0xb4c2ce : 0x8295a6,
+      map: textures.warshipHullMap || null,
+      roughness: 0.50,
+      metalness: 0.30
+    }),
+    shipSuper: new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.48,
+      metalness: 0.28,
+      side: THREE.DoubleSide
+    }),
+    fighterAirframe: new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      roughness: 0.36,
+      metalness: 0.40
+    }),
+    missileBody: new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      vertexColors: true,
+      emissive: 0x1a1d22,
+      roughness: 0.30,
+      metalness: 0.34
+    }),
+    vWake: createVWakeShaderMaterial(THREE, timeUniform),
+    bowSpray: createBowSprayShaderMaterial(THREE, timeUniform),
+    enemyFlame: createFlameShaderMaterial(THREE, timeUniform, 0xfff5c0, 0xff6208),
+    missileFlame: createFlameShaderMaterial(THREE, timeUniform, 0xffffff, 0xff7a12),
+    boltCore: new THREE.MeshBasicMaterial({
+      color: 0xfff7bf,
+      transparent: true,
+      opacity: 0.98
+    }),
+    boltGlow: new THREE.MeshBasicMaterial({
+      color: 0xff7a18,
+      transparent: true,
+      opacity: 0.72,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    }),
+    contrail: createContrailShaderMaterial(THREE),
+    fireSprite: new THREE.SpriteMaterial({
+      map: softTex,
+      color: 0xff9426,
+      transparent: true,
+      opacity: 0.95,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    })
   };
 
-  // Build Destroyer Pool
+  // Shared merged geometries
+  const turretMerged = buildMergedTurretGeometry(THREE);
+  const bowSprayPortTmp = buildBowSprayWingGeometry(THREE, -1);
+  const bowSprayStbdTmp = buildBowSprayWingGeometry(THREE, 1);
+  const mergedBowSpray = mergeAndDisposeParts([
+    prepareMergePart(THREE, bowSprayPortTmp),
+    prepareMergePart(THREE, bowSprayStbdTmp)
+  ]);
+  bowSprayPortTmp.dispose();
+  bowSprayStbdTmp.dispose();
+
+  const boltCoreGeo = ensureNormalsAndUv(THREE, new THREE.CylinderGeometry(0.45, 0.45, 12.0, 8));
+  boltCoreGeo.rotateX(Math.PI / 2);
+  const boltGlowGeo = ensureNormalsAndUv(THREE, new THREE.CylinderGeometry(1.55, 1.55, 16.5, 8));
+  boltGlowGeo.rotateX(Math.PI / 2);
+
+  const sharedGeos = {
+    shipHull: buildDestroyerHullGeometry(THREE),
+    shipTurret: turretMerged,
+    shipSuper: buildMergedDestroyerSuperstructureGeometry(THREE, turretMerged),
+    shipBowSpray: mergedBowSpray,
+    vWake: buildVWakeGeometry(THREE),
+    fighterAirframe: buildMergedFighterAirframeGeometry(THREE),
+    fighterAfterburners: buildMergedFighterAfterburnersGeometry(THREE),
+    missileBody: buildMergedMissileBodyGeometry(THREE),
+    missileFlame: buildMergedMissileFlameGeometry(THREE),
+    boltCore: boltCoreGeo,
+    boltGlow: boltGlowGeo
+  };
+
+  // Build Destroyer Pool (5 ships)
   let nextEnemyId = 1;
   const ships = [];
   for (let i = 0; i < MAX_SHIPS; i++) {
@@ -1201,19 +1510,20 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     });
   }
 
-  // Build Enemy Fighter Pool
+  // Shared 1-draw-call contrail system for all 5 enemy fighters
+  const contrails = createSharedContrailSystem(THREE, combatGroup, mats.contrail);
+
+  // Build Enemy Fighter Pool (5 fighters)
   const fighters = [];
   for (let i = 0; i < MAX_FIGHTERS; i++) {
     const rig = buildEnemyFighterRig(THREE, mats, sharedGeos, i);
     combatGroup.add(rig.root);
-    const trailL = createContrailRibbon(THREE, scene, mats.contrail);
-    const trailR = createContrailRibbon(THREE, scene, mats.contrail);
     fighters.push({
       id: nextEnemyId++,
       kind: 'fighter',
       rig,
-      trailL,
-      trailR,
+      stripL: i * 2,
+      stripR: i * 2 + 1,
       active: false,
       s: 0,
       latBase: 0,
@@ -1244,47 +1554,32 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     });
   }
 
-  // Build Player Homing Missile Pool
+  // Build Player Homing Missile Pool (merged body + exhaust cone + continuous cotton smoke ribbon!)
   const missiles = [];
   for (let i = 0; i < MAX_MISSILES; i++) {
     const grp = new THREE.Group();
     grp.visible = false;
 
     const body = new THREE.Mesh(sharedGeos.missileBody, mats.missileBody);
-    body.rotation.x = Math.PI / 2;
+    body.castShadow = false;
+    body.receiveShadow = false;
     grp.add(body);
 
-    const nose = new THREE.Mesh(sharedGeos.missileNose, mats.missileRed);
-    nose.rotation.x = -Math.PI / 2;
-    nose.position.set(0, 0, -2.55);
-    grp.add(nose);
-
-    const collar = new THREE.Mesh(sharedGeos.missileCollar, mats.missileGold);
-    collar.rotation.x = Math.PI / 2;
-    collar.position.set(0, 0, -1.2);
-    grp.add(collar);
-
-    const finH = new THREE.Mesh(sharedGeos.missileFin, mats.missileRed);
-    finH.position.set(0, 0, 1.5);
-    const finV = new THREE.Mesh(sharedGeos.missileFin, mats.missileRed);
-    finV.rotation.z = Math.PI / 2;
-    finV.position.set(0, 0, 1.5);
-    grp.add(finH, finV);
-
     const flame = new THREE.Mesh(sharedGeos.missileFlame, mats.missileFlame);
-    flame.rotation.x = Math.PI / 2;
-    flame.position.set(0, 0, 5.1);
+    flame.castShadow = false;
+    flame.receiveShadow = false;
     grp.add(flame);
 
-    const flare = new THREE.Sprite(mats.flareSprite);
-    flare.scale.set(6.2, 6.2, 1);
-    flare.position.set(0, 0, 2.3);
-    grp.add(flare);
-
     combatGroup.add(grp);
+
+    const ribbon = createMissileSmokeRibbon(THREE, combatGroup, smokeCottonTex);
+
     missiles.push({
       mesh: grp,
+      ribbon,
       active: false,
+      fading: false,
+      fadeTimer: 0,
       age: 0,
       maxAge: 2.8,
       x: 0,
@@ -1298,25 +1593,30 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       vz: 0,
       speed: baseSpeed + 1150,
       target: null,
-      launchSide: 1,
-      smokeAccum: 0
+      launchSide: 1
     });
   }
 
-  // Build Enemy Flak/Tracer Bolt Pool
+  // Instanced Enemy Flak / Tracer Bolts (ALL 28 bolts in just 2 draw calls total!)
+  const boltCoreInst = new THREE.InstancedMesh(sharedGeos.boltCore, mats.boltCore, MAX_BOLTS);
+  const boltGlowInst = new THREE.InstancedMesh(sharedGeos.boltGlow, mats.boltGlow, MAX_BOLTS);
+  boltCoreInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  boltGlowInst.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+  boltCoreInst.castShadow = false;
+  boltGlowInst.castShadow = false;
+  boltCoreInst.receiveShadow = false;
+  boltGlowInst.receiveShadow = false;
+  boltCoreInst.frustumCulled = false;
+  boltGlowInst.frustumCulled = false;
+  boltCoreInst.count = 0;
+  boltGlowInst.count = 0;
+  boltCoreInst.visible = false;
+  boltGlowInst.visible = false;
+  combatGroup.add(boltGlowInst, boltCoreInst);
+
   const bolts = [];
   for (let i = 0; i < MAX_BOLTS; i++) {
-    const grp = new THREE.Group();
-    grp.visible = false;
-    const core = new THREE.Mesh(sharedGeos.boltCore, mats.boltCore);
-    core.rotation.x = Math.PI / 2;
-    const glow = new THREE.Mesh(sharedGeos.boltGlow, mats.boltGlow);
-    glow.rotation.x = Math.PI / 2;
-    grp.add(glow, core);
-    combatGroup.add(grp);
-
     bolts.push({
-      mesh: grp,
       active: false,
       age: 0,
       maxAge: 2.2,
@@ -1333,7 +1633,7 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     });
   }
 
-  // Lightweight Built-In Impact/Muzzle Burst Pool
+  // Lightweight Built-In Impact/Muzzle Burst Pool (0 dc when idle!)
   const bursts = [];
   for (let i = 0; i < MAX_BURSTS; i++) {
     const sprite = new THREE.Sprite(mats.fireSprite.clone());
@@ -1349,17 +1649,22 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     });
   }
 
-  // Scratch vectors & track sample (zero GC in update loop!)
+  // Scratch objects (zero GC in update loop)
   const sampleScratch = {};
   const tmpVec = new THREE.Vector3();
   const tmpVecB = new THREE.Vector3();
   const tmpRight = new THREE.Vector3();
-  const tmpFwd = new THREE.Vector3();
   const tmpCamDir = new THREE.Vector3();
   const tmpHardpoint = new THREE.Vector3();
   const tmpLookTarget = new THREE.Vector3();
   const tmpWingL = new THREE.Vector3();
   const tmpWingR = new THREE.Vector3();
+  const tmpBoltPos = new THREE.Vector3();
+  const tmpBoltDir = new THREE.Vector3();
+  const tmpBoltQuat = new THREE.Quaternion();
+  const tmpBoltScale = new THREE.Vector3(1, 1, 1);
+  const tmpBoltMat = new THREE.Matrix4();
+  const AXIS_Z = new THREE.Vector3(0, 0, 1);
 
   // State
   let hp = DEFAULT_MAX_HP;
@@ -1459,10 +1764,10 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     f.rig.root.position.set(f.worldX, f.worldY, f.worldZ);
     f.rig.root.rotation.set(0, sampleScratch.yaw, 0);
 
-    // Seed curving contrails trailing naturally behind both wings!
     const bx = -sampleScratch.tx;
     const bz = -sampleScratch.tz;
-    f.trailL.resetAt(
+    contrails.resetStrip(
+      f.stripL,
       f.worldX - sampleScratch.rx * 6.4,
       f.worldY,
       f.worldZ - sampleScratch.rz * 6.4,
@@ -1470,7 +1775,8 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       0.015,
       bz
     );
-    f.trailR.resetAt(
+    contrails.resetStrip(
+      f.stripR,
       f.worldX + sampleScratch.rx * 6.4,
       f.worldY,
       f.worldZ + sampleScratch.rz * 6.4,
@@ -1481,18 +1787,17 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
   }
 
   /**
-   * Iconic hero formation matching the reference image right from frame 1 (both Title and Play!).
+   * Iconic hero formation framed cleanly on Title screen and opening seconds:
+   * bow-on destroyer at s+430, lat=-32; right broadside destroyer at s+540, lat=+135; two high banking fighters.
    */
   function spawnHeroFormation(startS = 0) {
     const s = Math.max(0, startS);
-    // Destroyers: Center-left hero bow-on (-28m clear of centerline!) + right broadside 3/4 cleanly separated!
-    placeShipAt(ships[0], s + 430, -28, Math.PI + 0.36, 3);
-    placeShipAt(ships[1], s + 545, 148, Math.PI - 0.68, 3);
+    placeShipAt(ships[0], s + 430, -32, Math.PI + 0.36, 3);
+    placeShipAt(ships[1], s + 540, 135, Math.PI - 0.68, 3);
     placeShipAt(ships[2], s + 980, -134, Math.PI + 0.52, 2);
     placeShipAt(ships[3], s + 1520, 68, Math.PI - 0.44, 3);
     placeShipAt(ships[4], s + 2080, -62, Math.PI + 0.46, 2);
 
-    // Fighters: High left-center & high right banking arcs well clear of top-left HP bar corner!
     placeFighterAt(fighters[0], s + 430, -72, 54, 30, 1);
     fighters[0].bank = -0.36;
     placeFighterAt(fighters[1], s + 560, 128, 52, 32, 1);
@@ -1500,6 +1805,7 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     placeFighterAt(fighters[2], s + 1020, -28, 38, 46, 2);
     placeFighterAt(fighters[3], s + 1480, 84, 58, 42, 1);
     placeFighterAt(fighters[4], s + 1960, -88, 44, 48, 1);
+    contrails.flush();
   }
 
   function respawnShipAhead(ship, playerS) {
@@ -1527,7 +1833,7 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     playTime = 0;
     lockedTarget = null;
     prevLockedId = null;
-    autoFireTimer = 0.28; // Guarantees glorious first curving missile within 1s of pressing Play!
+    autoFireTimer = 0.28;
     manualCooldown = 0;
     invulnTimer = 0;
     nextSide = 1;
@@ -1539,12 +1845,18 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
 
     for (let i = 0; i < missiles.length; i++) {
       missiles[i].active = false;
+      missiles[i].fading = false;
+      missiles[i].fadeTimer = 0;
       missiles[i].mesh.visible = false;
+      missiles[i].ribbon.hide();
     }
     for (let i = 0; i < bolts.length; i++) {
       bolts[i].active = false;
-      bolts[i].mesh.visible = false;
     }
+    boltCoreInst.count = 0;
+    boltGlowInst.count = 0;
+    boltCoreInst.visible = false;
+    boltGlowInst.visible = false;
     for (let i = 0; i < bursts.length; i++) {
       bursts[i].active = false;
       bursts[i].sprite.visible = false;
@@ -1567,19 +1879,26 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     return out.set(lastJetWorldX + side * 3.8, lastJetWorldY - 0.55, lastJetWorldZ);
   }
 
-  function launchMissile(jet, target, side) {
-    let m = null;
+  function acquireMissileSlot() {
     for (let i = 0; i < missiles.length; i++) {
-      if (!missiles[i].active) {
-        m = missiles[i];
-        break;
+      if (!missiles[i].active && !missiles[i].fading) return missiles[i];
+    }
+    // Recycle the oldest fading ribbon if all slots are busy
+    let oldest = null;
+    for (let i = 0; i < missiles.length; i++) {
+      if (missiles[i].fading && (!oldest || missiles[i].fadeTimer > oldest.fadeTimer)) {
+        oldest = missiles[i];
       }
     }
+    return oldest;
+  }
+
+  function launchMissile(jet, target, side) {
+    const m = acquireMissileSlot();
     if (!m) return false;
 
     getJetLaunchPoint(jet, side, tmpHardpoint);
 
-    // Track forward direction at jet location
     track.sample(lastPlayerS, sampleScratch);
     const fx = sampleScratch.tx;
     const fz = sampleScratch.tz;
@@ -1587,6 +1906,8 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     const rz = sampleScratch.rz;
 
     m.active = true;
+    m.fading = false;
+    m.fadeTimer = 0;
     m.age = 0;
     m.maxAge = 2.8;
     m.x = tmpHardpoint.x;
@@ -1597,10 +1918,9 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     m.prevZ = m.z;
     m.target = target;
     m.launchSide = side;
-    m.smokeAccum = 0;
     m.speed = lastJetSpeed + 1080;
 
-    // Dramatic wide outward-and-down swoop before homing curves tightly into the target!
+    // Dramatic wide outward-and-down swoop before homing curves tightly into the target
     const lateralKick = side * randomRange(155, 225);
     m.vx = fx * (lastJetSpeed + 260) + rx * lateralKick;
     m.vy = randomRange(-55, -25);
@@ -1611,7 +1931,13 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     m.mesh.lookAt(tmpLookTarget);
     m.mesh.visible = true;
 
-    // Cycle wing-mounted visual missiles
+    const invSpd = 1 / (Math.hypot(m.vx, m.vy, m.vz) || 1);
+    m.ribbon.resetAt(
+      m.x - m.vx * invSpd * 2.2,
+      m.y - m.vy * invSpd * 2.2,
+      m.z - m.vz * invSpd * 2.2
+    );
+
     if (jet && typeof jet.setMissileCount === 'function') {
       if (side < 0) pylonLeft = Math.max(0, pylonLeft - 1);
       else pylonRight = Math.max(0, pylonRight - 1);
@@ -1678,10 +2004,6 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
         b.vx = (dx / d) * speedMag;
         b.vy = (dy / d) * speedMag;
         b.vz = (dz / d) * speedMag;
-        b.mesh.position.set(ox, oy, oz);
-        tmpLookTarget.set(ox + b.vx, oy + b.vy, oz + b.vz);
-        b.mesh.lookAt(tmpLookTarget);
-        b.mesh.visible = true;
         emitBurst(ox, oy, oz, 3.2, 12.5, 0.22);
         return true;
       }
@@ -1696,7 +2018,6 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
 
     if (target.hp > 0) {
       if (target.kind === 'ship') {
-        // Show fiery orange deck explosion flame right on the damaged destroyer!
         target.rig.deckFire.visible = true;
         emitBurst(hitX, hitY, hitZ, 8.5, 36.0, 0.45);
       } else {
@@ -1714,8 +2035,8 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       } else {
         target.active = false;
         target.rig.root.visible = false;
-        target.trailL.hide();
-        target.trailR.hide();
+        contrails.hideStrip(target.stripL);
+        contrails.hideStrip(target.stripR);
         emitBurst(hitX, hitY, hitZ, 10.0, 44.0, 0.48);
       }
       events.push({ type: 'enemy_destroyed', x: hitX, y: hitY, z: hitZ, kind: target.kind });
@@ -1758,7 +2079,6 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       const sy = -tmpVec.y * 0.5 + 0.5;
       if (sx < 0.05 || sx > 0.95 || sy < 0.08 || sy > 0.90) return;
 
-      // Normalized projected reticle box dimensions
       const halfScreenHAtDist = fwdDot * tanHalfFov;
       const halfScreenWAtDist = halfScreenHAtDist * aspect;
       const wNorm = clampVal(
@@ -1806,7 +2126,6 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       prevLockedId = null;
     }
 
-    // Prioritize locked target first, then closest clearly visible targets, avoiding overlapping stacks!
     candidates.sort((a, b) => {
       if (a.locked !== b.locked) return a.locked ? -1 : 1;
       return a.dist - b.dist;
@@ -1838,6 +2157,14 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
     const deltaS = Math.max(0, s - lastPlayerS);
     lastPlayerS = s;
 
+    timeUniform.value = Number.isFinite(time) ? time : timeUniform.value + safeDt;
+
+    if (camera && camera.position) {
+      lastCamX = camera.position.x;
+      lastCamY = camera.position.y;
+      lastCamZ = camera.position.z;
+    }
+
     if (deltaS > 0.01 && safeDt > 0.001) {
       lastJetSpeed = clampVal(deltaS / safeDt, 400, 1400);
     } else {
@@ -1866,7 +2193,6 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
 
     if (isPlaying) {
       playTime += safeDt;
-      // Gradually rearm wing visual missiles
       pylonRefillTimer += safeDt;
       if (pylonRefillTimer > 0.9 && (pylonLeft < 3 || pylonRight < 3)) {
         pylonRefillTimer = 0;
@@ -1878,7 +2204,10 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       }
     }
 
+    const animTime = timeUniform.value;
+
     // 1. Update Naval Destroyers
+    const shipHeroOffsets = [430, 540, 980, 1520, 2080];
     for (let i = 0; i < ships.length; i++) {
       const sh = ships[i];
       if (!sh.active) {
@@ -1891,14 +2220,16 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
         sh.rig.bodyTilt.rotation.z = Math.min(0.45, sh.sinkTimer * 0.42) * (i % 2 === 0 ? 1 : -1);
         sh.rig.bodyTilt.rotation.x = Math.min(0.24, sh.sinkTimer * 0.22);
         sh.rig.bodyTilt.position.y = -sh.sinkTimer * 10.5;
-        const flick = 1 + Math.sin(time * 28 + i) * 0.3;
+        const flick = 1 + Math.sin(animTime * 28 + i) * 0.3;
         sh.rig.deckFire.scale.set(22 * flick, 22 * flick, 1);
         sh.rig.vWake.visible = sh.sinkTimer < 1.1;
+        sh.rig.bowSpray.visible = sh.sinkTimer < 0.7;
         if (sh.sinkTimer > 1.35 || sh.s < s - 160) {
           sh.active = false;
           sh.sinking = false;
           sh.rig.root.visible = false;
           sh.rig.vWake.visible = true;
+          sh.rig.bowSpray.visible = true;
           if (isPlaying) respawnShipAhead(sh, s);
         }
         continue;
@@ -1911,15 +2242,13 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
           continue;
         }
       } else {
-        // Keep scenic reference-image formation pacing ahead during Title flyover!
-        const heroOffsets = [430, 545, 980, 1520, 2080];
-        sh.s = s + heroOffsets[i];
+        sh.s = s + shipHeroOffsets[i];
       }
 
       track.sample(Math.max(0, sh.s), sampleScratch);
       sh.worldX = sampleScratch.x + sampleScratch.rx * sh.lat;
       sh.worldZ = sampleScratch.z + sampleScratch.rz * sh.lat;
-      sh.worldY = -1.35 + Math.sin(time * 1.65 + sh.bobPhase) * 0.26;
+      sh.worldY = -1.35 + Math.sin(animTime * 1.65 + sh.bobPhase) * 0.26;
       sh.aimX = sh.worldX;
       sh.aimY = 10.5 + sh.worldY;
       sh.aimZ = sh.worldZ;
@@ -1927,17 +2256,15 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       sh.rig.root.position.set(sh.worldX, 0, sh.worldZ);
       sh.rig.root.rotation.y = sampleScratch.yaw + sh.yawOffset;
       sh.rig.bodyTilt.position.y = sh.worldY;
-      sh.rig.bodyTilt.rotation.z = Math.sin(time * 1.3 + sh.bobPhase) * 0.022;
-      sh.rig.bodyTilt.rotation.x = Math.cos(time * 1.55 + sh.bobPhase) * 0.015;
-      sh.rig.radarSpinner.rotation.y = time * 2.8 + i;
+      sh.rig.bodyTilt.rotation.z = Math.sin(animTime * 1.3 + sh.bobPhase) * 0.022;
+      sh.rig.bodyTilt.rotation.x = Math.cos(animTime * 1.55 + sh.bobPhase) * 0.015;
 
-      // Gently animate damaged deck fire if hit
       if (sh.hp < sh.maxHp) {
-        const flick = 1.0 + Math.sin(time * 24 + i * 3) * 0.25;
+        const flick = 1.0 + Math.sin(animTime * 24 + i * 3) * 0.25;
         sh.rig.deckFire.scale.set(16 * flick, 16 * flick, 1);
       }
 
-      // Gently aim forward twin turret toward player jet
+      // Aim forward twin turret toward player jet
       sh.rig.foreTurret.tGroup.getWorldPosition(tmpVec);
       const dxP = lastJetWorldX - tmpVec.x;
       const dzP = lastJetWorldZ - tmpVec.z;
@@ -1948,7 +2275,6 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       while (relYaw < -Math.PI) relYaw += Math.PI * 2;
       sh.rig.foreTurret.tGroup.rotation.y = clampVal(relYaw, -1.25, 1.25);
 
-      // Fair, readable flak fire (opening 1.5s completely gentle!)
       if (isPlaying && playTime > 1.5) {
         const ds = sh.s - s;
         if (ds > 380 && ds < 1850) {
@@ -1967,7 +2293,8 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       }
     }
 
-    // 2. Update Enemy Fighter Jets + Sweeping White Contrails
+    // 2. Update Enemy Fighter Jets + Shared Single-Draw-Call Contrails
+    const fighterHeroOffsets = [430, 560, 1020, 1480, 1960];
     for (let i = 0; i < fighters.length; i++) {
       const f = fighters[i];
       if (!f.active) {
@@ -1982,24 +2309,22 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
           continue;
         }
       } else {
-        const heroOffsets = [430, 560, 1020, 1480, 1960];
-        f.s = s + heroOffsets[i];
+        f.s = s + fighterHeroOffsets[i];
       }
 
       const prevLat = f.lat;
       if (isPlaying) {
-        f.lat = f.latBase + Math.sin(time * f.latFreq + f.latPhase) * f.latAmp;
-        f.y = f.altBase + Math.cos(time * f.altFreq + f.altPhase) * f.altAmp;
+        f.lat = f.latBase + Math.sin(animTime * f.latFreq + f.latPhase) * f.latAmp;
+        f.y = f.altBase + Math.cos(animTime * f.altFreq + f.altPhase) * f.altAmp;
       } else {
-        // Gentle scenic banking arcs during title screen matching reference silhouettes
-        f.lat = f.latBase + Math.sin(time * 0.52 + f.latPhase) * 14;
-        f.y = f.altBase + Math.cos(time * 0.65 + f.altPhase) * 2.8;
+        f.lat = f.latBase + Math.sin(animTime * 0.52 + f.latPhase) * 14;
+        f.y = f.altBase + Math.cos(animTime * 0.65 + f.altPhase) * 2.8;
       }
 
       const latVel = (f.lat - prevLat) / safeDt;
       const targetBank = isPlaying
         ? clampVal(-latVel * 0.025, -0.78, 0.78)
-        : (i === 0 ? -0.44 : i === 1 ? 0.38 : Math.sin(time + i) * 0.32);
+        : (i === 0 ? -0.44 : i === 1 ? 0.38 : Math.sin(animTime + i) * 0.32);
       f.bank = lerp(f.bank, targetBank, Math.min(1, safeDt * 4.5));
 
       track.sample(Math.max(0, f.s), sampleScratch);
@@ -2011,17 +2336,15 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       f.aimZ = f.worldZ;
 
       f.rig.root.position.set(f.worldX, f.worldY, f.worldZ);
-      f.rig.root.rotation.set(Math.sin(time * 1.1 + i) * 0.04, sampleScratch.yaw + f.bank * 0.14, f.bank);
+      f.rig.root.rotation.set(Math.sin(animTime * 1.1 + i) * 0.04, sampleScratch.yaw + f.bank * 0.14, f.bank);
 
-      // Update world-space sleek white wingtip vapor contrails
       f.rig.root.updateMatrixWorld();
       tmpWingL.set(-6.4, 0, 4.4).applyMatrix4(f.rig.root.matrixWorld);
       tmpWingR.set(6.4, 0, 4.4).applyMatrix4(f.rig.root.matrixWorld);
-      tmpRight.set(sampleScratch.rx, 0, sampleScratch.rz);
-      f.trailL.push(tmpWingL.x, tmpWingL.y, tmpWingL.z, tmpRight.x, 0.12, tmpRight.z, 0.30);
-      f.trailR.push(tmpWingR.x, tmpWingR.y, tmpWingR.z, tmpRight.x, 0.12, tmpRight.z, 0.30);
+      tmpRight.set(sampleScratch.rx, 0.12, sampleScratch.rz);
+      contrails.pushStrip(f.stripL, tmpWingL.x, tmpWingL.y, tmpWingL.z, tmpRight.x, tmpRight.y, tmpRight.z, 0.34);
+      contrails.pushStrip(f.stripR, tmpWingR.x, tmpWingR.y, tmpWingR.z, tmpRight.x, tmpRight.y, tmpRight.z, 0.34);
 
-      // Occasional glowing enemy fighter tracer bursts
       if (isPlaying && playTime > 1.8) {
         const ds = f.s - s;
         if (ds > 320 && ds < 1650) {
@@ -2044,11 +2367,12 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
         }
       }
     }
+    contrails.flush();
 
     // 3. Evaluate Auto-Lock Reticle Target Projection
     evaluateTargeting(camera);
 
-    // 4. Auto-Fire Homing Missiles while Locked!
+    // 4. Auto-Fire Homing Missiles while Locked
     if (isPlaying && lockedTarget) {
       autoFireTimer -= safeDt;
       if (autoFireTimer <= 0) {
@@ -2060,14 +2384,27 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       autoFireTimer = Math.min(autoFireTimer, 0.18);
     }
 
-    // 5. Update Homing Missiles + Continuous Billowing White Smoke Trail Puffs!
+    // 5. Update Homing Missiles + Continuous Curved White Cotton Smoke Ribbons
     for (let i = 0; i < missiles.length; i++) {
       const m = missiles[i];
+      if (m.fading) {
+        m.fadeTimer += safeDt;
+        const fade = 1 - m.fadeTimer / MISSILE_TRAIL_FADE_SEC;
+        if (fade <= 0) {
+          m.fading = false;
+          m.ribbon.hide();
+        } else {
+          m.ribbon.rebuildMesh(lastCamX, lastCamY, lastCamZ, fade * fade);
+        }
+        continue;
+      }
       if (!m.active) continue;
 
       m.age += safeDt;
       if (m.age > m.maxAge) {
         m.active = false;
+        m.fading = true;
+        m.fadeTimer = 0;
         m.mesh.visible = false;
         continue;
       }
@@ -2076,7 +2413,6 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       m.prevY = m.y;
       m.prevZ = m.z;
 
-      // Validate target still alive; if dead, gently re-acquire locked or closest enemy
       if (!m.target || !m.target.active || m.target.sinking) {
         m.target = lockedTarget && lockedTarget.active && !lockedTarget.sinking ? lockedTarget : null;
       }
@@ -2091,7 +2427,6 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
         const dirY = dy / dist;
         const dirZ = dz / dist;
 
-        // Ramp guidance smoothly after initial 0.14s outward swoop for that iconic curved missile arc!
         const turnRate = m.age < 0.12 ? 1.8 : lerp(3.4, 14.5, clampVal((m.age - 0.12) / 0.35, 0, 1));
         const curSpd = Math.hypot(m.vx, m.vy, m.vz) || m.speed;
         const targetSpd = Math.min(m.speed + 240, curSpd + 1650 * safeDt);
@@ -2112,35 +2447,16 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       tmpLookTarget.set(m.x - m.vx, m.y - m.vy, m.z - m.vz);
       m.mesh.lookAt(tmpLookTarget);
 
-      // Emit dense overlapping white cotton smoke ribbon along swept segment (~5m spacing, zero polka-dots!)
-      const segDx = m.x - m.prevX;
-      const segDy = m.y - m.prevY;
-      const segDz = m.z - m.prevZ;
-      const segLen = Math.hypot(segDx, segDy, segDz);
+      // Update continuous camera-facing cotton smoke ribbon (1 draw call, zero polka-dots!)
       const invSpd = 1 / (Math.hypot(m.vx, m.vy, m.vz) || 1);
-      const tailOffX = -m.vx * invSpd * 4.8;
-      const tailOffY = -m.vy * invSpd * 4.8;
-      const tailOffZ = -m.vz * invSpd * 4.8;
-      const puffSteps = Math.max(4, Math.min(8, Math.ceil(segLen / 4.8)));
-      for (let k = 0; k < puffSteps; k++) {
-        const frac = (k + 0.5) / puffSteps;
-        const px = m.prevX + segDx * frac + tailOffX + randomRange(-0.35, 0.35);
-        const py = m.prevY + segDy * frac + tailOffY + randomRange(-0.35, 0.35);
-        const pz = m.prevZ + segDz * frac + tailOffZ + randomRange(-0.35, 0.35);
-        const camDx = px - lastCamX;
-        const camDy = py - lastCamY;
-        const camDz = pz - lastCamZ;
-        if (camDx * camDx + camDy * camDy + camDz * camDz < 28 * 28) continue;
-        events.push({
-          type: 'smoke_puff',
-          x: px,
-          y: py,
-          z: pz,
-          scale: clampVal(randomRange(0.76, 1.08) * (0.88 + Math.min(0.18, m.age * 0.25)), 0.68, 1.2)
-        });
-      }
+      m.ribbon.pushPoint(
+        m.x - m.vx * invSpd * 2.4,
+        m.y - m.vy * invSpd * 2.4,
+        m.z - m.vz * invSpd * 2.4
+      );
+      m.ribbon.rebuildMesh(lastCamX, lastCamY, lastCamZ, 1.0);
 
-      // Segment-based collision against target (prevents high-speed tunneling!)
+      // Segment-based collision against target
       let hit = false;
       if (m.target && m.target.active && !m.target.sinking) {
         const r = m.target.hitRadius;
@@ -2160,7 +2476,6 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
           hit = true;
         }
       }
-      // Also splash into ocean if missile dips below water
       if (!hit && m.y < 0.2) {
         emitBurst(m.x, 2.0, m.z, 5.0, 22.0, 0.34);
         hit = true;
@@ -2168,18 +2483,20 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
 
       if (hit) {
         m.active = false;
+        m.fading = true;
+        m.fadeTimer = 0;
         m.mesh.visible = false;
       }
     }
 
-    // 6. Update Enemy Flak / Tracer Bolts
+    // 6. Update Instanced Enemy Flak / Tracer Bolts (all 28 bolts in 2 draw calls!)
+    let activeBoltCount = 0;
     for (let i = 0; i < bolts.length; i++) {
       const b = bolts[i];
       if (!b.active) continue;
       b.age += safeDt;
       if (b.age > b.maxAge) {
         b.active = false;
-        b.mesh.visible = false;
         continue;
       }
 
@@ -2189,7 +2506,6 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
       b.x += b.vx * safeDt;
       b.y += b.vy * safeDt;
       b.z += b.vz * safeDt;
-      b.mesh.position.set(b.x, b.y, b.z);
 
       if (isPlaying && invulnTimer <= 0) {
         const dSq = distSqPointToSegment(
@@ -2215,9 +2531,26 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
             z: lastJetWorldZ
           });
           b.active = false;
-          b.mesh.visible = false;
+          continue;
         }
       }
+
+      tmpBoltPos.set(b.x, b.y, b.z);
+      tmpBoltDir.set(b.vx, b.vy, b.vz).normalize();
+      tmpBoltQuat.setFromUnitVectors(AXIS_Z, tmpBoltDir);
+      tmpBoltMat.compose(tmpBoltPos, tmpBoltQuat, tmpBoltScale);
+      boltCoreInst.setMatrixAt(activeBoltCount, tmpBoltMat);
+      boltGlowInst.setMatrixAt(activeBoltCount, tmpBoltMat);
+      activeBoltCount++;
+    }
+
+    boltCoreInst.count = activeBoltCount;
+    boltGlowInst.count = activeBoltCount;
+    boltCoreInst.visible = activeBoltCount > 0;
+    boltGlowInst.visible = activeBoltCount > 0;
+    if (activeBoltCount > 0) {
+      boltCoreInst.instanceMatrix.needsUpdate = true;
+      boltGlowInst.instanceMatrix.needsUpdate = true;
     }
 
     // 7. Update Built-in Fireball/Muzzle Burst Sprites
@@ -2257,9 +2590,9 @@ export function createCombat(THREE, scene, textures = {}, track, config = {}) {
   }
 
   function dispose() {
-    for (let i = 0; i < fighters.length; i++) {
-      fighters[i].trailL.dispose();
-      fighters[i].trailR.dispose();
+    contrails.dispose();
+    for (let i = 0; i < missiles.length; i++) {
+      missiles[i].ribbon.dispose();
     }
     for (let i = 0; i < bursts.length; i++) {
       bursts[i].sprite.material.dispose();

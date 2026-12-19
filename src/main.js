@@ -1,4 +1,4 @@
-import * as THREE from 'three/webgpu';
+import * as THREE from 'three';
 import './style.css';
 import { WORLD, JET, CAMERA, COLORS, STORAGE_KEYS } from './config.js';
 import { BIOMES } from './biomes.js';
@@ -76,7 +76,7 @@ const isSmallOrTouch = () =>
 
 function getTargetDpr() {
   const raw = window.devicePixelRatio || 1;
-  return Math.min(raw, isSmallOrTouch() ? 1.75 : 2.0);
+  return Math.min(raw, isSmallOrTouch() ? 1.5 : 1.75);
 }
 
 // --- Pooled Projected Combat Target Marker DOM (zero innerHTML thrashing!) ---
@@ -180,12 +180,13 @@ function createTargetMarkerPool(container, maxCount = 14) {
   return { update, clear };
 }
 
-// --- Async WebGPU Boot ---
-async function boot() {
-  const renderer = new THREE.WebGPURenderer({
+// --- Synchronous Native WebGL Boot (< 200ms) ---
+function boot() {
+  const renderer = new THREE.WebGLRenderer({
     canvas,
     antialias: true,
     powerPreference: 'high-performance',
+    preserveDrawingBuffer: false,
     alpha: false
   });
   renderer.setPixelRatio(getTargetDpr());
@@ -195,10 +196,7 @@ async function boot() {
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
-  await renderer.init();
-
-  const isWebGPU = Boolean(renderer.backend && renderer.backend.isWebGPUBackend);
-  const backendName = isWebGPU ? 'WebGPU' : 'WebGL2';
+  const backendName = renderer.capabilities?.isWebGL2 ? 'WebGL2' : 'WebGL';
   console.info(`[AERO COAST v3] Active renderer backend: ${backendName}`);
 
   const scene = new THREE.Scene();
@@ -210,25 +208,6 @@ async function boot() {
     1.0,
     CAMERA.FAR ?? 4800
   );
-
-  // Optional selective bloom on native WebGPU desktop only (bulletproof fallback otherwise)
-  let postProcessing = null;
-  if (isWebGPU && !isSmallOrTouch() && typeof THREE.PostProcessing === 'function') {
-    try {
-      const [{ pass }, { bloom }] = await Promise.all([
-        import('three/tsl'),
-        import('three/examples/jsm/tsl/display/BloomNode.js')
-      ]);
-      const scenePass = pass(scene, camera);
-      const sceneColor = scenePass.getTextureNode('output');
-      const bloomPass = bloom(sceneColor, 0.22, 0.42, 0.94);
-      postProcessing = new THREE.PostProcessing(renderer);
-      postProcessing.outputNode = sceneColor.add(bloomPass);
-    } catch (err) {
-      console.warn('[AERO COAST v3] Selective bloom bypassed:', err);
-      postProcessing = null;
-    }
-  }
 
   // --- Viewport & Responsive Adaptive FOV ---
   let viewW = Math.max(1, window.innerWidth);
@@ -974,11 +953,7 @@ async function boot() {
   }
 
   function renderFrame() {
-    if (postProcessing) {
-      postProcessing.render();
-    } else {
-      renderer.render(scene, camera);
-    }
+    renderer.render(scene, camera);
   }
 
   // --- Main Loop ---
@@ -1126,6 +1101,7 @@ async function boot() {
   // Clean lightweight verification/inspection hook (completely inert to players)
   window.__AERO_COAST__ = {
     getBackend: () => backendName,
+    getDrawCalls: () => renderer.info.render.calls,
     getState: () => state,
     getDistance: () => trackS,
     getSpeed: () => currentSpeed,
@@ -1188,6 +1164,8 @@ async function boot() {
   });
 }
 
-boot().catch((err) => {
+try {
+  boot();
+} catch (err) {
   console.error('[AERO COAST v3] Fatal initialization error:', err);
-});
+}

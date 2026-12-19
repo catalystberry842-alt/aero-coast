@@ -1783,6 +1783,263 @@ function buildWarshipHullMap(THREE) {
 }
 
 /**
+ * Painterly towering billowing cumulus thunderhead cloud bank (512x256 RGBA).
+ * Brilliant pure-white sunlit cauliflower crowns + crisp sky-blue shaded undersides!
+ */
+function buildCloudBankTexture(THREE, seed = 4109, tallCenter = true) {
+  const w = 512;
+  const h = 256;
+  const canvas = makeCanvas(w, h);
+  const ctx = canvas.getContext('2d');
+  const rand = mulberry32(seed);
+
+  ctx.clearRect(0, 0, w, h);
+
+  const clampLobe = (cx, cy, rx, ry) => {
+    const padX = 12;
+    const padTop = 14;
+    const maxRx = Math.min(rx, w * 0.44);
+    const maxRy = Math.min(ry, h * 0.42);
+    const safeCx = Math.max(padX + maxRx, Math.min(w - padX - maxRx, cx));
+    const safeCy = Math.max(padTop + maxRy, Math.min(h - 14, cy));
+    return { cx: safeCx, cy: safeCy, rx: maxRx, ry: maxRy };
+  };
+
+  const lobes = [];
+  // Broad solid billowing lower cumulus deck (zero hollow arch gap!)
+  const baseCount = 14;
+  for (let i = 0; i < baseCount; i++) {
+    const t = i / (baseCount - 1);
+    const edgeFade = Math.sin(t * Math.PI);
+    const rx = 28 + edgeFade * 36 + rand() * 14;
+    const ry = rx * (0.68 + rand() * 0.22);
+    const cx = 56 + t * (w - 112) + (rand() - 0.5) * 18;
+    const cy = h * 0.78 - edgeFade * 16 - rand() * 12;
+    lobes.push(clampLobe(cx, cy, rx, ry));
+  }
+
+  // Towering cauliflower upper domes (strictly inside top margin!)
+  const crowns = tallCenter
+    ? [
+        [0.50, 0.34, 62, 54],
+        [0.39, 0.42, 52, 46],
+        [0.61, 0.40, 54, 48],
+        [0.29, 0.56, 48, 40],
+        [0.72, 0.55, 50, 42],
+        [0.45, 0.52, 56, 48],
+        [0.56, 0.52, 56, 46],
+        [0.20, 0.66, 38, 30],
+        [0.82, 0.66, 38, 30]
+      ]
+    : [
+        [0.36, 0.46, 56, 46],
+        [0.54, 0.42, 60, 48],
+        [0.68, 0.52, 50, 40],
+        [0.24, 0.58, 44, 34],
+        [0.45, 0.56, 54, 42],
+        [0.79, 0.66, 38, 30],
+        [0.16, 0.68, 34, 26]
+      ];
+  for (const [ux, uy, rx, ry] of crowns) {
+    lobes.push(clampLobe(ux * w, uy * h, rx, ry));
+    // Add crisp medium sculpted sub-puffs around each dome crown!
+    for (let k = 0; k < 3; k++) {
+      const ang = -Math.PI * 0.9 + (k / 2) * Math.PI * 0.8 + (rand() - 0.5) * 0.4;
+      const sr = 20 + rand() * 18;
+      lobes.push(
+        clampLobe(
+          ux * w + Math.cos(ang) * rx * 0.62,
+          uy * h + Math.sin(ang) * ry * 0.56,
+          sr,
+          sr * (0.86 + rand() * 0.16)
+        )
+      );
+    }
+  }
+
+  // Pass 1: crisp sky-blue cool cloud shadow body
+  for (const l of lobes) {
+    const g = ctx.createRadialGradient(l.cx, l.cy + l.ry * 0.18, l.rx * 0.08, l.cx, l.cy, Math.max(l.rx, l.ry));
+    g.addColorStop(0.0, 'rgba(138, 184, 236, 0.96)');
+    g.addColorStop(0.72, 'rgba(122, 172, 228, 0.90)');
+    g.addColorStop(1.0, 'rgba(122, 172, 228, 0.0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(l.cx, l.cy + 6, l.rx * 1.04, l.ry * 0.96, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Pass 2: soft periwinkle mid-tone volume
+  for (const l of lobes) {
+    const g = ctx.createRadialGradient(l.cx + 3, l.cy - l.ry * 0.10, l.rx * 0.08, l.cx, l.cy, Math.max(l.rx, l.ry));
+    g.addColorStop(0.0, 'rgba(226, 238, 252, 0.98)');
+    g.addColorStop(0.68, 'rgba(182, 212, 244, 0.92)');
+    g.addColorStop(1.0, 'rgba(182, 212, 244, 0.0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(l.cx + 2, l.cy, l.rx * 0.95, l.ry * 0.88, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Pass 3: brilliant sunlit pure-white cumulus tops facing upper-right sun!
+  for (const l of lobes) {
+    const lx = l.cx + l.rx * 0.16;
+    const ly = l.cy - l.ry * 0.22;
+    const g = ctx.createRadialGradient(lx, ly, l.rx * 0.04, lx, ly, Math.max(l.rx, l.ry) * 0.84);
+    g.addColorStop(0.0, 'rgba(255, 255, 253, 1.0)');
+    g.addColorStop(0.58, 'rgba(252, 254, 255, 0.90)');
+    g.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.ellipse(lx, ly, l.rx * 0.80, l.ry * 0.72, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Softly mist the lower base edge cleanly into the horizon
+  ctx.globalCompositeOperation = 'destination-in';
+  const maskGrad = ctx.createLinearGradient(0, 0, 0, h);
+  maskGrad.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+  maskGrad.addColorStop(0.80, 'rgba(255,255,255,0.96)');
+  maskGrad.addColorStop(0.95, 'rgba(255,255,255,0.22)');
+  maskGrad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+  ctx.fillStyle = maskGrad;
+  ctx.fillRect(0, 0, w, h);
+  ctx.globalCompositeOperation = 'source-over';
+
+  return configureTexture(THREE, canvas, { srgb: true, repeat: false, anisotropy: 2 });
+}
+
+/**
+ * Rich stylized layered tropical volcanic mountain range silhouette (1024x384 RGBA).
+ * Renders sunlit emerald/slate ridges, sharp volcanic spires, and misty turquoise base fade!
+ */
+function buildVolcanoBackdropTexture(THREE, seed = 8821) {
+  const w = 1024;
+  const h = 384;
+  const canvas = makeCanvas(w, h);
+  const ctx = canvas.getContext('2d');
+  const rand = mulberry32(seed);
+
+  ctx.clearRect(0, 0, w, h);
+
+  const drawRange = (baseY, peakSpecs, fillTop, fillBot, ridgeCol, mistAlpha) => {
+    const pts = [];
+    for (let x = 0; x <= w; x += 4) {
+      const u = x / w;
+      let elev = 0;
+      for (const p of peakSpecs) {
+        const d = Math.abs(u - p.u) / p.w;
+        if (d < 1.0) {
+          const ridge = Math.pow(1 - d, p.sharp);
+          const jagged =
+            Math.sin(u * 48 + p.phase) * 0.06 +
+            Math.sin(u * 96 - p.phase * 1.4) * 0.03 +
+            Math.cos(u * 170 + p.phase * 0.7) * 0.015;
+          elev = Math.max(elev, p.h * Math.max(0, ridge + jagged * ridge));
+        }
+      }
+      pts.push({ x, y: baseY - elev });
+    }
+
+    const grad = ctx.createLinearGradient(0, baseY - 290, 0, baseY + 12);
+    grad.addColorStop(0.0, fillTop);
+    grad.addColorStop(0.55, fillBot);
+    grad.addColorStop(1.0, `rgba(148, 214, 240, ${mistAlpha})`);
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    for (const pt of pts) ctx.lineTo(pt.x, pt.y);
+    ctx.lineTo(w, h);
+    ctx.closePath();
+    ctx.fill();
+
+    // Sunlit right-facing volcanic ridge facets (facing top-right sun!)
+    ctx.save();
+    ctx.clip();
+    ctx.fillStyle = ridgeCol;
+    for (const p of peakSpecs) {
+      const px = p.u * w;
+      const py = baseY - p.h;
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.lineTo(px + p.w * w * 0.72, baseY + 20);
+      ctx.lineTo(px - p.w * w * 0.08 + (rand() - 0.5) * 18, baseY + 20);
+      ctx.closePath();
+      ctx.fill();
+    }
+    // Lush misty green lower volcanic foothills
+    const treeGrad = ctx.createLinearGradient(0, baseY - 95, 0, baseY + 6);
+    treeGrad.addColorStop(0.0, 'rgba(42, 134, 118, 0.0)');
+    treeGrad.addColorStop(0.55, 'rgba(48, 138, 108, 0.36)');
+    treeGrad.addColorStop(1.0, 'rgba(130, 206, 224, 0.58)');
+    ctx.fillStyle = treeGrad;
+    ctx.fillRect(0, baseY - 95, w, 105);
+    ctx.restore();
+  };
+
+  // Back hazy peaks
+  drawRange(
+    h - 14,
+    [
+      { u: 0.16, w: 0.18, h: 165, sharp: 1.45, phase: 1.1 },
+      { u: 0.52, w: 0.24, h: 145, sharp: 1.5, phase: 2.3 },
+      { u: 0.80, w: 0.20, h: 175, sharp: 1.55, phase: 3.7 }
+    ],
+    'rgba(88, 148, 206, 0.76)',
+    'rgba(104, 166, 214, 0.72)',
+    'rgba(182, 224, 248, 0.24)',
+    0.15
+  );
+
+  // Hero jagged twin-peak tropical volcanic island silhouette
+  drawRange(
+    h - 6,
+    [
+      { u: 0.32, w: 0.24, h: 278, sharp: 1.55, phase: 0.5 },
+      { u: 0.43, w: 0.17, h: 218, sharp: 1.65, phase: 1.9 },
+      { u: 0.67, w: 0.15, h: 122, sharp: 1.5, phase: 2.8 }
+    ],
+    'rgba(58, 118, 174, 0.94)',
+    'rgba(62, 134, 158, 0.94)',
+    'rgba(154, 214, 226, 0.32)',
+    0.35
+  );
+
+  return configureTexture(THREE, canvas, { srgb: true, repeat: false, anisotropy: 2 });
+}
+
+/**
+ * Thick billowing white cotton puff sprite for curved missile smoke trails & explosions.
+ */
+function buildSmokeCottonTexture(THREE) {
+  const size = 128;
+  const canvas = makeCanvas(size, size);
+  const ctx = canvas.getContext('2d');
+  const rand = mulberry32(6617);
+  ctx.clearRect(0, 0, size, size);
+
+  const puffs = [
+    { x: 64, y: 66, r: 44 },
+    { x: 46, y: 58, r: 30 },
+    { x: 82, y: 58, r: 32 },
+    { x: 64, y: 44, r: 28 },
+    { x: 52, y: 78, r: 26 },
+    { x: 78, y: 78, r: 24 }
+  ];
+  for (const p of puffs) {
+    const g = ctx.createRadialGradient(p.x + 4, p.y - 6, p.r * 0.1, p.x, p.y, p.r);
+    g.addColorStop(0.0, 'rgba(255, 255, 255, 0.95)');
+    g.addColorStop(0.58, 'rgba(232, 240, 248, 0.72)');
+    g.addColorStop(1.0, 'rgba(205, 220, 236, 0.0)');
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(p.x + (rand() - 0.5) * 4, p.y + (rand() - 0.5) * 4, p.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  return configureTexture(THREE, canvas, { srgb: true, repeat: false, anisotropy: 1 });
+}
+
+/**
  * Generates all procedural textures needed by AERO COAST v3.
  */
 export function createTextures(THREE) {
@@ -1805,6 +2062,10 @@ export function createTextures(THREE) {
   const lighthouseStripeMap = buildLighthouseStripeMap(THREE);
   const stoneViaductMap = buildStoneViaductMap(THREE);
   const godRayMap = buildGodRayMap(THREE);
+  const cloudBankTexA = buildCloudBankTexture(THREE, 4109, true);
+  const cloudBankTexB = buildCloudBankTexture(THREE, 7283, false);
+  const volcanoBackdropTex = buildVolcanoBackdropTexture(THREE, 8821);
+  const smokeCottonTex = buildSmokeCottonTexture(THREE);
 
   const envTargets = [];
   const ownedEnvTextures = [];
@@ -1846,6 +2107,11 @@ export function createTextures(THREE) {
     lighthouseStripeMap,
     stoneViaductMap,
     godRayMap,
+
+    cloudBankTexA,
+    cloudBankTexB,
+    volcanoBackdropTex,
+    smokeCottonTex,
 
     _envTargets: envTargets,
     _ownedEnvTextures: ownedEnvTextures,
@@ -1897,7 +2163,11 @@ export function disposeTextures(textures) {
     'terracottaRoofMap',
     'lighthouseStripeMap',
     'stoneViaductMap',
-    'godRayMap'
+    'godRayMap',
+    'cloudBankTexA',
+    'cloudBankTexB',
+    'volcanoBackdropTex',
+    'smokeCottonTex'
   ];
 
   const disposed = new Set();
