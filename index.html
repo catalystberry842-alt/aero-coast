@@ -6,14 +6,14 @@
       name="viewport"
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
     />
-    <meta name="theme-color" content="#1f6ca6" />
+    <meta name="theme-color" content="#0c63d4" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
     <meta
       name="description"
-      content="AERO COAST — Supersonic WebGPU coastal jet canyon flight across five shifting biomes."
+      content="AERO COAST — 900 m/s stylized WebGPU tropical naval & aerial combat."
     />
-    <title>AERO COAST — Supersonic Canyon Flight</title>
+    <title>AERO COAST — Tropical Jet Combat</title>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -26,13 +26,16 @@
 
     <div id="speed-vignette" aria-hidden="true"></div>
     <div id="scrape-flash" aria-hidden="true"></div>
+    <div id="damage-vignette" aria-hidden="true"></div>
     <div id="flash-overlay" aria-hidden="true"></div>
+
+    <div id="target-overlay" aria-hidden="true"></div>
 
     <div id="title-screen" class="screen active">
       <div class="title-content">
-        <div class="title-eyebrow">SUPERSONIC CORRIDOR</div>
+        <div class="title-eyebrow">TROPICAL ARCHIPELAGO</div>
         <h1 class="title-heading">AERO COAST</h1>
-        <p class="title-tagline">Carve the canyons. Outrun the horizon.</p>
+        <p class="title-tagline">Lock on. Strike the fleet. 900 m/s.</p>
         <button id="btn-play" class="btn-primary" type="button">PLAY</button>
         <div class="title-hints" aria-hidden="true">
           <span>HOLD LEFT / RIGHT</span>
@@ -44,16 +47,54 @@
 
     <div id="hud" class="hud hidden" aria-live="off">
       <div class="hud-top">
+        <div id="hp-wrap" class="hp-wrap" aria-label="Hull integrity">
+          <div class="hp-jet-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="22" height="22">
+              <path
+                d="M12 2.2 14.3 9.2l7.1 4.1-.6 1.9-6.6-1.9-.6 4.7 2.8 2-.4 1.6L12 20.4 8 21.6l-.4-1.6 2.8-2-.6-4.7-6.6 1.9-.6-1.9 7.1-4.1L12 2.2Z"
+                fill="currentColor"
+                transform="rotate(42 12 12)"
+              />
+            </svg>
+          </div>
+          <div class="hp-bar-track">
+            <div id="hp-bar-fill" class="hp-bar-fill" style="width: 100%"></div>
+          </div>
+        </div>
+
         <div class="telemetry-bar">
           <div class="distance-pill">
             <span id="distance-value">0</span>
             <span class="distance-unit">m</span>
           </div>
           <div class="speed-pill">
-            <span id="speed-value">810 km/h</span>
+            <span id="speed-value">900 m/s</span>
+          </div>
+          <div class="kills-pill" aria-label="Targets destroyed">
+            <span class="kills-label">KO</span>
+            <span id="kills-value">0</span>
           </div>
         </div>
-        <div id="biome-toast" class="biome-toast hidden" aria-hidden="true">AMALFI COAST</div>
+      </div>
+
+      <div id="biome-toast" class="biome-toast hidden" aria-hidden="true">TROPICAL ARCHIPELAGO</div>
+
+      <div id="crosshair" class="crosshair" aria-hidden="true">
+        <svg viewBox="0 0 120 120" width="120" height="120">
+          <circle
+            cx="60"
+            cy="60"
+            r="42"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.6"
+          />
+          <line x1="60" y1="6" x2="60" y2="28" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" />
+          <line x1="60" y1="92" x2="60" y2="114" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" />
+          <line x1="6" y1="60" x2="28" y2="60" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" />
+          <line x1="92" y1="60" x2="114" y2="60" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" />
+          <circle cx="60" cy="60" r="2.6" fill="currentColor" />
+        </svg>
       </div>
 
       <div class="controls-bar" role="group" aria-label="Flight steering controls">
@@ -99,7 +140,7 @@
       <div class="gameover-card">
         <div id="new-best-badge" class="best-badge hidden">NEW BEST</div>
         <h2 id="gameover-title" class="gameover-heading">FLIGHT ENDED</h2>
-        <div id="gameover-biome" class="gameover-biome">AMALFI COAST</div>
+        <div id="gameover-biome" class="gameover-biome">TROPICAL ARCHIPELAGO</div>
 
         <div class="stats-grid">
           <div class="stat-item">
@@ -109,6 +150,10 @@
           <div class="stat-item">
             <span class="stat-label">BEST</span>
             <span id="best-distance" class="stat-value">0 m</span>
+          </div>
+          <div class="stat-item">
+            <span class="stat-label">DESTROYED</span>
+            <span id="gameover-kills" class="stat-value">0</span>
           </div>
         </div>
 

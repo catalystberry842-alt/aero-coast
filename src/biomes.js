@@ -1,309 +1,258 @@
 import { WORLD } from './config.js';
 
 /**
- * Five rich, cohesive, distinct daylight/sunset/polar/dusk coastal biomes
- * with zero-allocation smooth interpolation between transitions.
+ * Four vibrant stylized ocean biomes centered on the signature tropical archipelago.
+ * Zero-allocation smooth interpolation via getBiomeBlendState() and lerpBiome().
  */
 export const BIOMES = [
   {
-    id: 'golden_coast',
-    name: 'AMALFI COAST',
-    accent: '#f59e42',
+    id: 'tropical_archipelago',
+    name: 'TROPICAL ARCHIPELAGO',
+    accent: '#08c9d6',
 
-    // Sky & atmosphere (golden Mediterranean late afternoon matching concept render)
-    skyZenith: 0x1b66ad,
-    skyMid: 0x67a7db,
-    skyHorizon: 0xfce7c8,
-    fogColor: 0xd8dde0,
-    fogNear: 215,
-    fogFar: 940,
-    cloudColor: 0xfff6e8,
-    cloudShadow: 0x9eb2c7,
+    // Vivid rich royal-azure sky & crisp sunlit cumulus clouds (matches reference art)
+    skyZenith: 0x064ec2,
+    skyMid: 0x2588eb,
+    skyHorizon: 0xaee3fc,
+    fogColor: 0x7ec8f2,
+    fogNear: 1050,
+    fogFar: 2850,
+    cloudColor: 0xffffff,
+    cloudShadow: 0x78aee6,
 
-    // Sun & lighting (sun tucked high upper-right casting diagonal golden god-rays!)
-    sunDir: [0.64, 0.36, -0.68],
-    sunColor: 0xffe4b0,
-    sunGlow: 0xffc074,
-    sunIntensity: 3.1,
-    sunDiscSize: 0.025,
-    hemiSky: 0xadd8ff,
-    hemiGround: 0xb59568,
-    hemiIntensity: 1.32,
-    rimColor: 0x8cc8ff,
-    rimIntensity: 0.82,
-    ambientIntensity: 0.34,
-    exposure: 1.05,
+    // Bright top-right sun & crisp daylight fill
+    sunDir: [0.68, 0.56, -0.47],
+    sunColor: 0xfff8df,
+    sunGlow: 0xffe49e,
+    sunIntensity: 3.15,
+    sunDiscSize: 0.028,
+    hemiSky: 0x9ed8ff,
+    hemiGround: 0x216a9e,
+    hemiIntensity: 1.42,
+    rimColor: 0x7fd6ff,
+    rimIntensity: 0.90,
+    ambientIntensity: 0.36,
+    exposure: 1.07,
 
-    // Ocean water (jewel turquoise coves & deep teal-sapphire strait)
-    waterDeep: 0x06415c,
-    waterShallow: 0x16a2a8,
-    waterHighlight: 0x62dfd2,
-    waterFoam: 0xfaffff,
-    waterGlint: 0xfff0c2,
-    waveHeight: 1.12,
-    waveSpeed: 1.18,
-    waterRoughness: 0.13,
-    fresnelPower: 3.2,
-
-    // Cliffs, strata & flora (golden-ochre stratified limestone + olive pines + hazy blue peaks)
-    wallBase: 0xd9b98c,
-    wallMid: 0xa47d56,
-    wallDark: 0x5c4636,
-    wallRidge: 0xebd0a8,
-    wallRim: 0xf6e6c9,
-    outerRidge: 0x768fa0,
-    foliageMain: 0x3f6132,
-    foliageAlt: 0x5f7c3c,
-    structureBase: 0xf2eadb,
-    structureAccent: 0xb84c35,
-    emissiveColor: 0xffe3b3,
-    emissiveStrength: 0.1,
-
-    // Atmospheric feature flags
-    auroraStrength: 0.0,
-    starStrength: 0.0,
-    particleColor: 0xfff0d4,
-    particleSpeed: 1.0
-  },
-  {
-    id: 'emerald_fjord',
-    name: 'EMERALD FJORD',
-    accent: '#28c79e',
-
-    // Sky & atmosphere (crisp bright jade daylight)
-    skyZenith: 0x136a8a,
-    skyMid: 0x4ca9b8,
-    skyHorizon: 0xd7f1eb,
-    fogColor: 0xc4e5df,
-    fogNear: 205,
-    fogFar: 890,
-    cloudColor: 0xf1fcf9,
-    cloudShadow: 0x8db2b5,
-
-    // Sun & lighting
-    sunDir: [-0.42, 0.56, -0.71],
-    sunColor: 0xf8fff0,
-    sunGlow: 0x9ef2dc,
-    sunIntensity: 2.95,
-    sunDiscSize: 0.019,
-    hemiSky: 0xa2ece6,
-    hemiGround: 0x2c5646,
-    hemiIntensity: 1.15,
-    rimColor: 0x69e2c8,
-    rimIntensity: 0.85,
-    ambientIntensity: 0.3,
-    exposure: 1.05,
-
-    // Ocean water (crystal turquoise-teal lagoon)
-    waterDeep: 0x05404a,
-    waterShallow: 0x0d9d92,
-    waterHighlight: 0x4ce0b9,
-    waterFoam: 0xf2fffc,
-    waterGlint: 0xe6fff6,
-    waveHeight: 0.9,
-    waveSpeed: 1.0,
+    // Deep jewel sapphire -> rich vibrant cobalt -> glowing tropical turquoise shallows
+    waterDeep: 0x013470,
+    waterMid: 0x035ea8,
+    waterShallow: 0x07c4d6,
+    waterHighlight: 0x16dce8,
+    waterFoam: 0xffffff,
+    waterGlint: 0xfff2c7,
+    waveHeight: 1.65,
+    waveSpeed: 1.35,
     waterRoughness: 0.12,
     fresnelPower: 3.1,
 
-    // Cliffs, strata & flora (dark wet volcanic basalt + lush emerald canopies)
-    wallBase: 0x4f5b5d,
-    wallMid: 0x353f43,
-    wallDark: 0x1e2629,
-    wallRidge: 0x5c735f,
-    wallRim: 0xa8d4b7,
-    outerRidge: 0x334747,
-    foliageMain: 0x1f6e43,
-    foliageAlt: 0x3da05c,
-    structureBase: 0x465254,
-    structureAccent: 0x92f0dc,
-    emissiveColor: 0xc2fff0,
-    emissiveStrength: 0.12,
+    // Stylized chiseled rock cliffs, golden beaches & lush golden-lime/emerald foliage
+    wallBase: 0x9c8f81,
+    wallMid: 0x6b676e,
+    wallDark: 0x464e64,
+    wallRidge: 0xd4be9a,
+    wallRim: 0xead8b8,
+    sandColor: 0xe8cf97,
+    outerRidge: 0x5c96cb,
+    mountainFar: 0x5b94c8,
+    foliageMain: 0x2f8a3e,
+    foliageAlt: 0x6ea828,
+    structureBase: 0x6e7f8e,
+    structureAccent: 0xdf2f2b,
+    emissiveColor: 0xfff0c8,
+    emissiveStrength: 0.08,
 
     // Atmospheric feature flags
     auroraStrength: 0.0,
     starStrength: 0.0,
-    particleColor: 0xe4fff8,
-    particleSpeed: 1.08
-  },
-  {
-    id: 'crimson_canyon',
-    name: 'CRIMSON GORGE',
-    accent: '#ef6b3a',
-
-    // Sky & atmosphere (dramatic blazing amber-rose sunset)
-    skyZenith: 0x4a2f59,
-    skyMid: 0xc95b45,
-    skyHorizon: 0xffc680,
-    fogColor: 0xe89e6f,
-    fogNear: 200,
-    fogFar: 880,
-    cloudColor: 0xffd7a3,
-    cloudShadow: 0x994a42,
-
-    // Sun & lighting
-    sunDir: [0.22, 0.19, -0.95],
-    sunColor: 0xffb36b,
-    sunGlow: 0xff6e3a,
-    sunIntensity: 3.35,
-    sunDiscSize: 0.032,
-    hemiSky: 0xffb88c,
-    hemiGround: 0x6e311d,
-    hemiIntensity: 0.92,
-    rimColor: 0xff914d,
-    rimIntensity: 0.9,
-    ambientIntensity: 0.25,
-    exposure: 1.08,
-
-    // Ocean water (molten golden copper river)
-    waterDeep: 0x3e1e1c,
-    waterShallow: 0x8f4628,
-    waterHighlight: 0xe6954c,
-    waterFoam: 0xffecd6,
-    waterGlint: 0xffd98a,
-    waveHeight: 0.95,
-    waveSpeed: 1.25,
-    waterRoughness: 0.15,
-    fresnelPower: 3.2,
-
-    // Cliffs, strata & flora (terracotta/vermilion/ochre stratified sandstone)
-    wallBase: 0xc45d36,
-    wallMid: 0x933924,
-    wallDark: 0x541f18,
-    wallRidge: 0xe4924c,
-    wallRim: 0xffcb8c,
-    outerRidge: 0x733229,
-    foliageMain: 0x7a6d33,
-    foliageAlt: 0xa6893e,
-    structureBase: 0xa85535,
-    structureAccent: 0xffb454,
-    emissiveColor: 0xff9a52,
-    emissiveStrength: 0.1,
-
-    // Atmospheric feature flags
-    auroraStrength: 0.0,
-    starStrength: 0.08,
-    particleColor: 0xffd2a1,
+    particleColor: 0xffffff,
     particleSpeed: 1.2
   },
   {
-    id: 'arctic_glacier',
-    name: 'ARCTIC TRENCH',
-    accent: '#4cd4f0',
+    id: 'coral_golden_atoll',
+    name: 'CORAL GOLDEN ATOLL',
+    accent: '#ffb347',
 
-    // Sky & atmosphere (crisp polar sky with teal-cyan aurora)
-    skyZenith: 0x0c2e54,
-    skyMid: 0x2a6d9c,
-    skyHorizon: 0xbde9f7,
-    fogColor: 0xb0dceb,
-    fogNear: 215,
-    fogFar: 900,
-    cloudColor: 0xe8f9ff,
-    cloudShadow: 0x7da4bf,
+    // Sun-drenched late-afternoon cobalt sky fading to warm golden aqua haze
+    skyZenith: 0x1054a8,
+    skyMid: 0x4798dc,
+    skyHorizon: 0xfde2b8,
+    fogColor: 0xb9dff0,
+    fogNear: 940,
+    fogFar: 2650,
+    cloudColor: 0xfff7e8,
+    cloudShadow: 0x8fb0d8,
 
-    // Sun & lighting
-    sunDir: [-0.62, 0.25, -0.74],
-    sunColor: 0xe8f8ff,
-    sunGlow: 0x7eeeff,
-    sunIntensity: 2.65,
-    sunDiscSize: 0.02,
-    hemiSky: 0x9de6ff,
-    hemiGround: 0x416885,
-    hemiIntensity: 1.25,
-    rimColor: 0x58f2df,
-    rimIntensity: 0.95,
-    ambientIntensity: 0.34,
+    // Golden high-angle coastal sun
+    sunDir: [0.64, 0.42, -0.64],
+    sunColor: 0xffe4ad,
+    sunGlow: 0xffc06b,
+    sunIntensity: 3.25,
+    sunDiscSize: 0.032,
+    hemiSky: 0xffe5c2,
+    hemiGround: 0x1d7c94,
+    hemiIntensity: 1.38,
+    rimColor: 0x7be8ff,
+    rimIntensity: 0.92,
+    ambientIntensity: 0.36,
     exposure: 1.07,
 
-    // Ocean water (dark mirror polar fjord)
-    waterDeep: 0x062036,
-    waterShallow: 0x13597a,
-    waterHighlight: 0x7adbf2,
-    waterFoam: 0xf4fcff,
-    waterGlint: 0xdffbff,
-    waveHeight: 0.85,
-    waveSpeed: 0.95,
+    // Glowing emerald-turquoise coral lagoon meeting deep royal azure
+    waterDeep: 0x044b7a,
+    waterMid: 0x0688b5,
+    waterShallow: 0x18d8c9,
+    waterHighlight: 0x5ff2de,
+    waterFoam: 0xffffff,
+    waterGlint: 0xffe8a8,
+    waveHeight: 1.55,
+    waveSpeed: 1.28,
+    waterRoughness: 0.11,
+    fresnelPower: 3.0,
+
+    // Sun-warmed limestone sea stacks & bright golden-olive palms
+    wallBase: 0xc2ab8d,
+    wallMid: 0x8a7564,
+    wallDark: 0x505264,
+    wallRidge: 0xead5b0,
+    wallRim: 0xfce7c2,
+    sandColor: 0xf2dbb0,
+    outerRidge: 0x7099bd,
+    mountainFar: 0x6f98ba,
+    foliageMain: 0x3b8f38,
+    foliageAlt: 0x82b82a,
+    structureBase: 0x758594,
+    structureAccent: 0xe63b2b,
+    emissiveColor: 0xffe0a8,
+    emissiveStrength: 0.1,
+
+    auroraStrength: 0.0,
+    starStrength: 0.0,
+    particleColor: 0xfff5de,
+    particleSpeed: 1.25
+  },
+  {
+    id: 'azure_glacier_strait',
+    name: 'AZURE GLACIER STRAIT',
+    accent: '#4be3ff',
+
+    // Crisp ultra-clear polar cerulean daylight sky
+    skyZenith: 0x0c4fa3,
+    skyMid: 0x3895df,
+    skyHorizon: 0xd0f4ff,
+    fogColor: 0xaadff5,
+    fogNear: 980,
+    fogFar: 2720,
+    cloudColor: 0xffffff,
+    cloudShadow: 0x7caad9,
+
+    // Crisp diamond-bright Arctic sunlight
+    sunDir: [-0.60, 0.48, -0.64],
+    sunColor: 0xf2fbff,
+    sunGlow: 0xa8f0ff,
+    sunIntensity: 3.05,
+    sunDiscSize: 0.025,
+    hemiSky: 0xbceeff,
+    hemiGround: 0x2f6c96,
+    hemiIntensity: 1.44,
+    rimColor: 0x6bf0ff,
+    rimIntensity: 0.98,
+    ambientIntensity: 0.40,
+    exposure: 1.06,
+
+    // Vivid electric sapphire-cobalt ocean with glacial cyan ice shallows
+    waterDeep: 0x033875,
+    waterMid: 0x0668b0,
+    waterShallow: 0x22d2ea,
+    waterHighlight: 0x7cf0ff,
+    waterFoam: 0xffffff,
+    waterGlint: 0xeafaff,
+    waveHeight: 1.5,
+    waveSpeed: 1.2,
     waterRoughness: 0.09,
     fresnelPower: 2.8,
 
-    // Cliffs, strata & flora (glowing translucent glacial blue-white ice walls)
-    wallBase: 0xcfeff9,
-    wallMid: 0x7bc1db,
-    wallDark: 0x336d8d,
-    wallRidge: 0xf0fbff,
+    // Crisp faceted polar basalt & sunlit glacier blue-white ice cliffs
+    wallBase: 0xb8dce9,
+    wallMid: 0x6a9eb8,
+    wallDark: 0x3d5c7c,
+    wallRidge: 0xeefbff,
     wallRim: 0xffffff,
-    outerRidge: 0x95cbe0,
-    foliageMain: 0x2d5b66,
-    foliageAlt: 0x468491,
-    structureBase: 0xdff6ff,
-    structureAccent: 0x3de4f7,
-    emissiveColor: 0x7ceeff,
-    emissiveStrength: 0.2,
+    sandColor: 0xd9edf2,
+    outerRidge: 0x72b0d8,
+    mountainFar: 0x74a8d0,
+    foliageMain: 0x257a62,
+    foliageAlt: 0x4ca878,
+    structureBase: 0x6d8091,
+    structureAccent: 0xe3302c,
+    emissiveColor: 0x9ef0ff,
+    emissiveStrength: 0.14,
 
-    // Atmospheric feature flags
-    auroraStrength: 0.95,
-    starStrength: 0.35,
-    particleColor: 0xffffff,
-    particleSpeed: 1.15
+    auroraStrength: 0.28,
+    starStrength: 0.05,
+    particleColor: 0xf4fcff,
+    particleSpeed: 1.2
   },
   {
-    id: 'dusk_skyline',
-    name: 'NEON STRAIT',
-    accent: '#2de2e6',
+    id: 'sunset_fleet_bay',
+    name: 'SUNSET FLEET BAY',
+    accent: '#ff6f48',
 
-    // Sky & atmosphere (coral-amber horizon to crisp slate-indigo coastal dusk)
-    skyZenith: 0x0b1630,
-    skyMid: 0x213a63,
-    skyHorizon: 0xf08c5c,
-    fogColor: 0x293b5c,
-    fogNear: 195,
-    fogFar: 880,
-    cloudColor: 0xffb38a,
-    cloudShadow: 0x1d2b45,
+    // Vivid stylized arcade sunset: deep royal cobalt zenith -> warm coral-peach horizon
+    skyZenith: 0x1e4a9e,
+    skyMid: 0x6e78c8,
+    skyHorizon: 0xffba85,
+    fogColor: 0xd9a89d,
+    fogNear: 920,
+    fogFar: 2620,
+    cloudColor: 0xffe4c7,
+    cloudShadow: 0x7d80b8,
 
-    // Sun & lighting
-    sunDir: [-0.18, 0.09, -0.98],
-    sunColor: 0xffaa6e,
-    sunGlow: 0xff6e4a,
-    sunIntensity: 2.2,
-    sunDiscSize: 0.028,
-    hemiSky: 0x4978ad,
-    hemiGround: 0x1b2638,
-    hemiIntensity: 0.85,
-    rimColor: 0x2de2e6,
-    rimIntensity: 1.25,
-    ambientIntensity: 0.32,
-    exposure: 1.14,
+    // Dramatic low golden-coral battle sun on the right flank
+    sunDir: [0.72, 0.26, -0.64],
+    sunColor: 0xffc682,
+    sunGlow: 0xff7e42,
+    sunIntensity: 3.30,
+    sunDiscSize: 0.036,
+    hemiSky: 0xffcca6,
+    hemiGround: 0x2b4d82,
+    hemiIntensity: 1.20,
+    rimColor: 0x68c6ff,
+    rimIntensity: 1.05,
+    ambientIntensity: 0.34,
+    exposure: 1.09,
 
-    // Ocean water (obsidian mirror ocean reflecting horizon amber & cyan lights)
-    waterDeep: 0x040b18,
-    waterShallow: 0x0e2a42,
-    waterHighlight: 0x29b5c9,
-    waterFoam: 0xc2f2fa,
-    waterGlint: 0xffb578,
-    waveHeight: 0.92,
-    waveSpeed: 1.1,
-    waterRoughness: 0.07,
-    fresnelPower: 2.5,
+    // Vibrant deep indigo-sapphire waves catching fiery golden glitter & turquoise coves
+    waterDeep: 0x052d6e,
+    waterMid: 0x0c5c9e,
+    waterShallow: 0x0caeb8,
+    waterHighlight: 0x3ad1d4,
+    waterFoam: 0xfff5e8,
+    waterGlint: 0xffcf7a,
+    waveHeight: 1.75,
+    waveSpeed: 1.42,
+    waterRoughness: 0.11,
+    fresnelPower: 3.0,
 
-    // Cliffs, strata & skyline (cool architectural slate concrete + warm/cyan glow)
-    wallBase: 0x2b394b,
-    wallMid: 0x1e2938,
-    wallDark: 0x121923,
-    wallRidge: 0x40546e,
-    wallRim: 0x47d7e0,
-    outerRidge: 0x172336,
-    foliageMain: 0x1e3847,
-    foliageAlt: 0x2b5063,
-    structureBase: 0x233142,
-    structureAccent: 0x2de2e6,
-    emissiveColor: 0x4ce8f0,
-    emissiveStrength: 0.85,
+    // Warm rose-grey faceted volcanic stone & emerald-gold cliff tops
+    wallBase: 0x9f817e,
+    wallMid: 0x6c596a,
+    wallDark: 0x3f405c,
+    wallRidge: 0xe3b896,
+    wallRim: 0xffd2a3,
+    sandColor: 0xebc294,
+    outerRidge: 0x6a6e9e,
+    mountainFar: 0x666c9c,
+    foliageMain: 0x2d7d40,
+    foliageAlt: 0x73a82c,
+    structureBase: 0x697888,
+    structureAccent: 0xe8332c,
+    emissiveColor: 0xffba75,
+    emissiveStrength: 0.2,
 
-    // Atmospheric feature flags
     auroraStrength: 0.0,
-    starStrength: 0.85,
-    particleColor: 0xffd08f,
-    particleSpeed: 1.3
+    starStrength: 0.22,
+    particleColor: 0xffe0b8,
+    particleSpeed: 1.35
   }
 ];
 
@@ -344,6 +293,7 @@ const COLOR_KEYS = [
   'hemiGround',
   'rimColor',
   'waterDeep',
+  'waterMid',
   'waterShallow',
   'waterHighlight',
   'waterFoam',
@@ -353,7 +303,9 @@ const COLOR_KEYS = [
   'wallDark',
   'wallRidge',
   'wallRim',
+  'sandColor',
   'outerRidge',
+  'mountainFar',
   'foliageMain',
   'foliageAlt',
   'structureBase',
@@ -382,7 +334,7 @@ const NUMERIC_KEYS = [
 ];
 
 /**
- * Returns the active biome index, upcoming biome index, and smooth blend factor [0..1]
+ * Returns active biome index, upcoming biome index, and smooth blend factor [0..1]
  * centered across each biome boundary (distance = k * BIOME_LENGTH).
  */
 export function getBiomeBlendState(distance, out = null) {
@@ -391,7 +343,8 @@ export function getBiomeBlendState(distance, out = null) {
     nextIndex: 1,
     blend: 0,
     biomeProgress: 0,
-    portalProximity: 0
+    portalProximity: 0,
+    activeIndex: 0
   };
 
   const s = distance > 0 ? distance : 0;
@@ -410,12 +363,10 @@ export function getBiomeBlendState(distance, out = null) {
   let blend = 0;
 
   if (seg > 0 && local < halfTrans) {
-    // Second half of entering the current biome from previous biome
     aIndex = prevIdx;
     bIndex = idx;
     blend = smoothstep01(0.5 + local / trans);
   } else if (local > len - halfTrans) {
-    // First half of blending into the next biome
     aIndex = idx;
     bIndex = nextIdx;
     blend = smoothstep01((local - (len - halfTrans)) / trans);
@@ -425,7 +376,7 @@ export function getBiomeBlendState(distance, out = null) {
   const distToNext = len - local;
   const distToPrev = seg > 0 ? local : len;
   const nearest = distToNext < distToPrev ? distToNext : distToPrev;
-  const portalWindow = 140;
+  const portalWindow = 450;
   const portalProximity = nearest < portalWindow ? 1 - nearest / portalWindow : 0;
 
   target.index = aIndex;
@@ -459,7 +410,6 @@ export function lerpBiome(a, b, t, out = null) {
     res[key] = lerpNum(a[key], b[key], k);
   }
 
-  // Normalize interpolated sun direction
   const sx = lerpNum(a.sunDir[0], b.sunDir[0], k);
   const sy = lerpNum(a.sunDir[1], b.sunDir[1], k);
   const sz = lerpNum(a.sunDir[2], b.sunDir[2], k);

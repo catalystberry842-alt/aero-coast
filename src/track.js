@@ -2,20 +2,21 @@ import { WORLD } from './config.js';
 import { getBiomeBlendState } from './biomes.js';
 
 /**
- * Arc-length parameterized continuous winding canyon/coast track.
+ * Arc-length parameterized wide open ocean archipelago track scaled for 900 m/s.
  *
  * Sign convention (right-handed Three.js Y-up, forward = -Z at s = 0):
- *   - Tangent  T = normalize(dx/ds, 0, dz/ds)  -> (0, 0, -1) at s = 0
- *   - Right    R = (-tz, 0, tx)                -> (1, 0, 0) at s = 0
- *   - Yaw      yaw = atan2(-tx, -tz)           -> rotates local (0,0,-1) to T
+ *   - Tangent   T = normalize(dx/ds, 0, dz/ds)  -> (0, 0, -1) at s = 0
+ *   - Right     R = (-tz, 0, tx)                -> (1, 0, 0) at s = 0
+ *   - Yaw       yaw = atan2(-tx, -tz)           -> rotates local (0,0,-1) to T
  *   - Curvature kappa = dot(dT/ds, R)
  *       > 0 when bending RIGHT (+R / +X) -> centrifugal force pulls LEFT (-R)
  *       < 0 when bending LEFT  (-R / -X) -> centrifugal force pulls RIGHT (+R)
  */
 
-const STEP = 4.0; // Arc-length sample resolution (meters)
-const MAX_SLOPE = 0.62; // |dx/ds| bound guaranteeing steady forward -Z flow
-const INITIAL_CAPACITY = 8192; // Pre-allocated ~32.7 km, grows lazily if surpassed
+const STEP = 16.0; // Arc-length sample resolution (meters) — 131 km initial buffer
+const MAX_SLOPE = 0.45; // |dx/ds| <= 0.45 for sweeping open-ocean sightlines
+const MAX_HALF_WIDTH = 215;
+const INITIAL_CAPACITY = 8192; // Pre-allocated ~131 km, grows cleanly if surpassed
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -38,7 +39,7 @@ function smoothstep(edge0, edge1, x) {
 }
 
 /**
- * Soft-clamps a value smoothly within (-limit, +limit) using tanh so derivatives remain C-infinity.
+ * Smooth C-infinity soft clamp keeping derivatives bounded inside (-limit, +limit).
  */
 function softLimit(x, limit) {
   return limit * Math.tanh(x / limit);
@@ -49,84 +50,83 @@ function buildCurveParams(seed) {
   const p = (idx) => rand() * Math.PI * 2 + idx * 0.7;
 
   return {
-    // Layered non-repeating frequencies for sweeping coastal arcs + dramatic S-bends
-    f1: 0.00145 + rand() * 0.00025,
+    // Long sweeping ocean arcs scaled for 900 m/s so |k| stays comfortably <= 0.0011
+    f1: 0.00032 + rand() * 0.00008,
     p1: p(1),
-    f2: 0.0029 + rand() * 0.00045,
+    f2: 0.00064 + rand() * 0.00014,
     p2: p(2),
-    f3: 0.0052 + rand() * 0.0008,
+    f3: 0.00108 + rand() * 0.00022,
     p3: p(3),
-    f4: 0.0086 + rand() * 0.0011,
+    f4: 0.00168 + rand() * 0.00028,
     p4: p(4),
-    f5: 0.0132 + rand() * 0.0015,
+    f5: 0.00225 + rand() * 0.00035,
     p5: p(5),
-    fW1: 0.0021 + rand() * 0.0004,
+    fW1: 0.00048 + rand() * 0.00012,
     pW1: p(6),
-    fW2: 0.0063 + rand() * 0.0009,
+    fW2: 0.00115 + rand() * 0.00024,
     pW2: p(7),
-    // Slight directional sign flip so each seed opens into a fresh memorable first bend
     sign: rand() > 0.5 ? 1 : -1
   };
 }
 
 /**
- * Target lateral heading slope dx/ds (before unit-length tangent renormalization).
- * Guarantees a smooth, exciting sweeping opener around s = 0..400m that visibly bends ahead!
+ * Target lateral heading slope dx/ds (bounded within [-0.45, 0.45], gentle |k| <= 0.0011).
+ * Opens straight ahead with a subtle graceful curve in the far distance so warships,
+ * fighters, and sunlit tropical islands fill the center vista immediately.
  */
 function evalRawHeadingSlope(s, params) {
-  // Smooth gentle ramp from 0 at launch so the jet starts straight down the sunlit channel
-  const intro = smoothstep(55, 420, s);
-  // Progressive difficulty scaling over the first ~10 km
-  const ramp = 0.62 + 0.38 * smoothstep(250, 9500, s);
+  const intro = smoothstep(380, 2200, s);
+  const ramp = 0.68 + 0.32 * smoothstep(1500, 38000, s);
 
-  // Subtle opener sweep so curves are unmistakably visible on the title flyover too
-  const openerSweep = Math.sin(s * 0.0044) * smoothstep(90, 260, s) * 0.24;
+  // Subtle distant opener curve visible along the horizon
+  const openerSweep = Math.sin(s * 0.00072) * smoothstep(500, 1800, s) * 0.14;
 
-  // Non-repeating sum of sweeping canyon curves & dramatic S-bends
-  const c1 = Math.sin(s * params.f1 + params.p1) * 0.30;
-  const c2 = Math.sin(s * params.f2 + params.p2) * 0.25;
-  const c3 = Math.sin(s * params.f3 + params.p3) * 0.20;
-  const c4 = Math.sin(s * params.f4 + params.p4) * 0.13;
-  // Occasional sharper switchback pulses modulated by a slow envelope
-  const env = 0.5 + 0.5 * Math.sin(s * 0.00085 + params.p5);
-  const c5 = Math.sin(s * params.f5 + params.p5) * 0.11 * env;
+  // Non-repeating sum of gentle sweeping archipelago arcs
+  const c1 = Math.sin(s * params.f1 + params.p1) * 0.24;
+  const c2 = Math.sin(s * params.f2 + params.p2) * 0.18;
+  const c3 = Math.sin(s * params.f3 + params.p3) * 0.12;
+  const c4 = Math.sin(s * params.f4 + params.p4) * 0.065;
+  const env = 0.5 + 0.5 * Math.sin(s * 0.00021 + params.p5);
+  const c5 = Math.sin(s * params.f5 + params.p5) * 0.045 * env;
 
   const combined = (openerSweep + (c1 + c2 + c3 + c4 + c5) * intro) * ramp * params.sign;
 
-  // Keep slightly straighter straightaway right through each biome portal (for monumental framing)
+  // Keep clean sweeping sightlines approaching each biome boundary
   const mod = s % WORLD.BIOME_LENGTH;
   const dPortal = Math.min(mod, WORLD.BIOME_LENGTH - mod);
-  const portalEase = s < 200 ? 1.0 : 0.42 + 0.58 * smoothstep(15, 175, dPortal);
+  const portalEase = s < 900 ? 1.0 : 0.45 + 0.55 * smoothstep(80, 680, dPortal);
 
   return softLimit(combined * portalEase, MAX_SLOPE);
 }
 
 /**
- * Returns the navigable corridor half-width at arc length s.
- * Wide forgiving opener (38m), gradually sculpting into thrilling narrow canyon bends (22..36m).
+ * Navigable open-ocean channel half-width at arc length `s`.
+ * Wide scenic archipelago bays (195..215m), gently breathing between 135..215m.
  */
 function evalHalfWidth(s, params) {
   const base = WORLD.BASE_HALF_WIDTH;
   const minW = WORLD.MIN_HALF_WIDTH;
 
-  if (s <= 0) return base + 2;
+  if (s <= 0) return clamp(base + 12, minW, MAX_HALF_WIDTH);
 
-  // Wide sunlit opener that smoothly narrows after 400m
-  const introBlend = smoothstep(260, 1400, s);
-  const progressTighten = smoothstep(600, 18000, s) * 7.5;
+  const introBlend = smoothstep(1400, 6500, s);
+  const progressTighten = smoothstep(4500, 85000, s) * 32;
 
-  // Organic canyon breathing (wide scenic bays alternating with tighter gorges)
   const breathe =
-    Math.sin(s * params.fW1 + params.pW1) * 4.2 +
-    Math.sin(s * params.fW2 + params.pW2) * 2.4;
+    Math.sin(s * params.fW1 + params.pW1) * 16 +
+    Math.sin(s * params.fW2 + params.pW2) * 9;
 
-  // Slightly widen around each biome transition portal for epic visual vistas
   const mod = s % WORLD.BIOME_LENGTH;
   const dPortal = Math.min(mod, WORLD.BIOME_LENGTH - mod);
-  const portalWiden = s > 400 ? (1 - smoothstep(0, 130, dPortal)) * 5.5 : 0;
+  const portalWiden = s > 1800 ? (1 - smoothstep(0, 560, dPortal)) * 18 : 0;
 
-  const raw = base + 2 * (1 - introBlend) - progressTighten * introBlend + breathe * introBlend + portalWiden;
-  return clamp(raw, minW, 40);
+  const raw =
+    base +
+    12 * (1 - introBlend) -
+    progressTighten * introBlend +
+    breathe * introBlend +
+    portalWiden;
+  return clamp(raw, minW, MAX_HALF_WIDTH);
 }
 
 export function createTrack(seed = 2026) {
@@ -134,7 +134,7 @@ export function createTrack(seed = 2026) {
   let params = buildCurveParams(currentSeed);
 
   let capacity = INITIAL_CAPACITY;
-  let count = 0; // Number of valid computed samples [0..count-1]
+  let count = 0;
 
   // Structure-of-arrays cache for zero-GC arc-length lookup
   let xs = new Float64Array(capacity);
@@ -204,7 +204,7 @@ export function createTrack(seed = 2026) {
       const sMid = sPrev + STEP * 0.5;
       const sNext = sPrev + STEP;
 
-      // RK2 midpoint integration at exact unit-speed tangent keeps ds = STEP accurate
+      // RK2 midpoint integration with exact unit-speed tangent
       const slopeMid = evalRawHeadingSlope(sMid, params);
       const txMid = slopeMid;
       const tzMid = -Math.sqrt(Math.max(0.01, 1 - slopeMid * slopeMid));
@@ -222,7 +222,6 @@ export function createTrack(seed = 2026) {
       tzs[count] = tzNext;
       halfWidths[count] = evalHalfWidth(sNext, params);
 
-      // Exact discrete signed curvature kappa = dot(dT/ds, R_mid)
       const dtx = (txNext - txs[i]) / STEP;
       const dtz = (tzNext - tzs[i]) / STEP;
       const rMidX = -tzMid;
@@ -237,25 +236,23 @@ export function createTrack(seed = 2026) {
     if (newSeed !== undefined && newSeed !== null) {
       currentSeed = newSeed >>> 0;
     } else {
-      // Advance seed deterministically on restart if caller doesn't pass one
       currentSeed = (currentSeed + 0x9e3779b9) >>> 0;
     }
     params = buildCurveParams(currentSeed);
     initOrigin();
-    // Pre-warm first ~4 km for zero frame hitch on launch
-    ensureUpTo(4000);
+    // Pre-warm first ~18 km for zero frame hitch at 900 m/s
+    ensureUpTo(18000);
   }
 
   function getPortalDistance(s) {
     if (s < 0) return WORLD.BIOME_LENGTH - s;
     const len = WORLD.BIOME_LENGTH;
     const mod = s % len;
-    // Ignore s = 0 launch origin as a biome portal
     if (s < len * 0.5) return len - mod;
     return Math.min(mod, len - mod);
   }
 
-  function isNearPortal(s, range = 90) {
+  function isNearPortal(s, range = 360) {
     return getPortalDistance(s) <= range;
   }
 
@@ -269,7 +266,7 @@ export function createTrack(seed = 2026) {
   }
 
   /**
-   * Samples track position, frame, curvature, width, and biome blend state at arc length `s`.
+   * Samples track position, frame, curvature, half-width, and biome blend state at arc length `s`.
    * Writes directly into `out` (zero GC allocation).
    */
   function sample(s, out = null) {
@@ -296,11 +293,10 @@ export function createTrack(seed = 2026) {
     };
 
     if (s <= 0) {
-      // Straight backward runway extension behind launch origin (for chase camera / trailing segments)
       target.s = s;
       target.x = 0;
       target.y = WORLD.ALTITUDE;
-      target.z = -s; // Negative s gives positive Z (behind origin)
+      target.z = -s;
       target.tx = 0;
       target.ty = 0;
       target.tz = -1;
@@ -343,8 +339,7 @@ export function createTrack(seed = 2026) {
 
     getBiomeBlendState(s, biomeStateScratch);
 
-    // Subtle visual landmark hints along the canyon
-    const archWave = Math.max(0, Math.sin(s * 0.0082 + params.p3));
+    const archWave = Math.max(0, Math.sin(s * 0.0021 + params.p3));
     const speedBoost = biomeStateScratch.portalProximity * 0.5;
 
     target.s = s;
@@ -370,7 +365,7 @@ export function createTrack(seed = 2026) {
   }
 
   initOrigin();
-  ensureUpTo(4000);
+  ensureUpTo(18000);
 
   return {
     reset,

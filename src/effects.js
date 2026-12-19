@@ -294,9 +294,9 @@ export function createEffects(THREE, scene, textures, config) {
   const domeGeo = new THREE.SphereGeometry(1, 32, 20);
   const shockDomeAlphaU = uniform(0);
   const ndotv = clamp(abs(dot(normalize(normalView), normalize(positionViewDirection))), 0.0, 1.0);
-  const fresnelRim = pow(oneMinus(ndotv), 4.5);
+  const fresnelRim = pow(oneMinus(ndotv), 6.2);
   const shockDomeMat = new BasicMat({
-    color: 0xffdda8,
+    color: 0xffa64d,
     transparent: true,
     blending: THREE.AdditiveBlending,
     depthWrite: false,
@@ -795,6 +795,568 @@ export function createEffects(THREE, scene, textures, config) {
       }
       s.mat.opacity = Math.pow(1 - t, 1.25);
     }
+
+    // Step combat VFX (thick white missile smoke plumes + enemy explosions)
+    updateCombatEffects(dt);
+  }
+
+  // =========================================================================
+  // 2B. COMBAT VFX: THICK BILLOWY WHITE MISSILE SMOKE + ENEMY EXPLOSIONS
+  // =========================================================================
+  const combatGroup = new THREE.Group();
+  combatGroup.name = 'combat_effects';
+  scene.add(combatGroup);
+
+  const colMissileWarm = new THREE.Color(0xfff5db);
+  const colMissileWhite = new THREE.Color(0xffffff);
+  const colMissileCool = new THREE.Color(0xdbeafa);
+  const colEnemyDark = new THREE.Color(0x28303b);
+  const colEnemyWarm = new THREE.Color(0x6e4230);
+
+  // Soft cotton-cloud alpha texture for crisp thick white missile smoke ribbon
+  const MISSILE_SMOKE_COUNT = 380;
+  const missileSmokePool = [];
+  let missileSmokeCursor = 0;
+
+  for (let i = 0; i < MISSILE_SMOKE_COUNT; i++) {
+    const mat = new SpriteMat({
+      map: softTex,
+      color: 0xffffff,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.visible = false;
+    combatGroup.add(sprite);
+    missileSmokePool.push({
+      sprite,
+      mat,
+      active: false,
+      age: 0,
+      life: 0.85,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      startScale: 1.8,
+      endScale: 5.0,
+      baseAlpha: 0.84
+    });
+  }
+
+  /**
+   * Tight sculpted sunlit white cotton puff for curving interpolated missile exhaust trails.
+   * Clamped so high upstream scales never white out the camera.
+   */
+  function spawnMissileSmokePuff(x, y, z, scale = 1.0) {
+    const p = missileSmokePool[missileSmokeCursor];
+    missileSmokeCursor = (missileSmokeCursor + 1) % MISSILE_SMOKE_COUNT;
+    const sc = Math.min(1.5, Math.max(0.4, Number(scale) || 1.0));
+    p.active = true;
+    p.age = 0;
+    p.life = randRange(0.65, 0.95);
+    p.vx = randRange(-0.75, 0.75) * sc;
+    p.vy = randRange(0.55, 1.75) * sc;
+    p.vz = randRange(-0.75, 0.75) * sc;
+    p.startScale = randRange(1.5, 2.1) * sc;
+    p.endScale = randRange(4.0, 6.2) * sc;
+    p.baseAlpha = randRange(0.78, 0.9);
+    p.sprite.position.set(
+      x + randRange(-0.18, 0.18) * sc,
+      y + randRange(-0.16, 0.16) * sc,
+      z + randRange(-0.18, 0.18) * sc
+    );
+    p.sprite.scale.set(p.startScale, p.startScale, 1);
+    p.mat.color.copy(colMissileWarm);
+    p.mat.opacity = p.baseAlpha;
+    p.sprite.visible = true;
+  }
+
+  // Fiery enemy hit/destroy fireballs (additive bright yellow-orange-red)
+  const ENEMY_FIRE_COUNT = 84;
+  const enemyFirePool = [];
+  let enemyFireCursor = 0;
+
+  for (let i = 0; i < ENEMY_FIRE_COUNT; i++) {
+    const mat = new SpriteMat({
+      map: softTex,
+      color: 0xffc04d,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.visible = false;
+    combatGroup.add(sprite);
+    enemyFirePool.push({
+      sprite,
+      mat,
+      active: false,
+      age: 0,
+      delay: 0,
+      life: 0.65,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      startScale: 4,
+      endScale: 24,
+      buoyancy: 14,
+      drag: 2.2
+    });
+  }
+
+  // Dark billowing smoke from enemy ship/fighter blasts
+  const ENEMY_SMOKE_COUNT = 72;
+  const enemySmokePool = [];
+  let enemySmokeCursor = 0;
+
+  for (let i = 0; i < ENEMY_SMOKE_COUNT; i++) {
+    const mat = new SpriteMat({
+      map: softTex,
+      color: 0x353c46,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.visible = false;
+    combatGroup.add(sprite);
+    enemySmokePool.push({
+      sprite,
+      mat,
+      active: false,
+      age: 0,
+      delay: 0,
+      life: 1.8,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      startScale: 5,
+      endScale: 28,
+      buoyancy: 11,
+      drag: 1.4,
+      baseAlpha: 0.72
+    });
+  }
+
+  // Radiating bright sparks on ship/fighter hits
+  const ENEMY_SPARK_COUNT = 96;
+  const enemySparkGeo = new THREE.BoxGeometry(0.32, 0.32, 4.6);
+  const enemySparkPool = [];
+  let enemySparkCursor = 0;
+
+  for (let i = 0; i < ENEMY_SPARK_COUNT; i++) {
+    const mat = new BasicMat({
+      map: sparkTex,
+      color: 0xffd266,
+      transparent: true,
+      opacity: 0,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false
+    });
+    const mesh = new THREE.Mesh(enemySparkGeo, mat);
+    mesh.visible = false;
+    combatGroup.add(mesh);
+    enemySparkPool.push({
+      mesh,
+      mat,
+      active: false,
+      age: 0,
+      life: 0.55,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      scale: 1
+    });
+  }
+
+  // Huge white ocean splash plumes when warships explode
+  const ENEMY_SPLASH_COUNT = 64;
+  const enemySplashPool = [];
+  let enemySplashCursor = 0;
+
+  for (let i = 0; i < ENEMY_SPLASH_COUNT; i++) {
+    const mat = new SpriteMat({
+      map: softTex,
+      color: 0xf6fcff,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.visible = false;
+    combatGroup.add(sprite);
+    enemySplashPool.push({
+      sprite,
+      mat,
+      active: false,
+      age: 0,
+      life: 1.2,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      startScale: 6,
+      endScale: 24,
+      baseAlpha: 0.9
+    });
+  }
+
+  // Expanding ocean blast rings when warships sink
+  const ENEMY_RING_COUNT = 8;
+  const enemyRingPool = [];
+  let enemyRingCursor = 0;
+
+  for (let i = 0; i < ENEMY_RING_COUNT; i++) {
+    const mat = new BasicMat({
+      map: ringTex,
+      color: 0xeefbff,
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      side: THREE.DoubleSide
+    });
+    const mesh = new THREE.Mesh(ringGeo, mat);
+    mesh.rotation.x = -Math.PI * 0.5;
+    mesh.visible = false;
+    combatGroup.add(mesh);
+    enemyRingPool.push({
+      mesh,
+      mat,
+      active: false,
+      age: 0,
+      life: 1.35,
+      startScale: 8,
+      endScale: 78,
+      baseAlpha: 0.85
+    });
+  }
+
+  const enemyFlashLight = new THREE.PointLight(0xffa440, 0, 260, 1.4);
+  enemyFlashLight.visible = false;
+  combatGroup.add(enemyFlashLight);
+  let enemyLightLife = 0;
+  let enemyLightPeak = 0;
+
+  /**
+   * Fiery naval destroyer or enemy fighter hit/destroy explosion.
+   * @param {number} x
+   * @param {number} y
+   * @param {number} z
+   * @param {boolean} isBig True for full ship/fighter kill blast; false for crisp hit burst
+   */
+  function spawnEnemyExplosion(x, y, z, isBig = false) {
+    const scale = isBig ? (y < 24 ? 1.85 : 1.35) : 0.78;
+    const isNearWater = y < 26;
+
+    // Bright dynamic point light flash
+    enemyFlashLight.position.set(x, Math.max(waterY + 4, y + 3), z);
+    enemyLightPeak = isBig ? 95 : 42;
+    enemyLightLife = isBig ? 0.52 : 0.24;
+    enemyFlashLight.intensity = enemyLightPeak;
+    enemyFlashLight.visible = true;
+
+    // Core white-hot -> molten orange-yellow fireball billows
+    const fireCount = isBig ? 16 : 6;
+    for (let i = 0; i < fireCount; i++) {
+      const f = enemyFirePool[enemyFireCursor];
+      enemyFireCursor = (enemyFireCursor + 1) % ENEMY_FIRE_COUNT;
+      const theta = Math.random() * Math.PI * 2;
+      const elev = randRange(-0.2, 1.1);
+      const spd = randRange(8, isBig ? 38 : 22) * scale;
+      f.active = true;
+      f.age = 0;
+      f.delay = i < 3 ? 0 : randRange(0, isBig ? 0.16 : 0.06);
+      f.life = randRange(0.42, isBig ? 0.95 : 0.48);
+      f.vx = Math.cos(theta) * spd;
+      f.vy = Math.sin(elev) * spd * 0.85 + (isBig ? 10 : 4);
+      f.vz = Math.sin(theta) * spd;
+      f.startScale = randRange(5.5, 9.8) * scale;
+      f.endScale = randRange(18, isBig ? 34 : 18) * scale;
+      f.buoyancy = randRange(8, 20);
+      f.drag = randRange(1.8, 2.8);
+      f.sprite.position.set(
+        x + randRange(-2.5, 2.5) * scale,
+        y + randRange(-1.2, 2.2) * scale,
+        z + randRange(-2.5, 2.5) * scale
+      );
+      f.sprite.scale.set(f.startScale, f.startScale, 1);
+      f.mat.color.copy(colWhiteHot);
+      f.mat.opacity = 0;
+      f.sprite.visible = f.delay <= 0;
+    }
+
+    // Thick billowing dark-grey smoke clouds rising behind the fire
+    const smokeCount = isBig ? 14 : 4;
+    for (let i = 0; i < smokeCount; i++) {
+      const sm = enemySmokePool[enemySmokeCursor];
+      enemySmokeCursor = (enemySmokeCursor + 1) % ENEMY_SMOKE_COUNT;
+      const theta = Math.random() * Math.PI * 2;
+      const spd = randRange(4, isBig ? 24 : 12) * scale;
+      sm.active = true;
+      sm.age = 0;
+      sm.delay = randRange(0.02, isBig ? 0.24 : 0.08);
+      sm.life = randRange(1.0, isBig ? 2.4 : 1.15);
+      sm.vx = Math.cos(theta) * spd;
+      sm.vy = randRange(10, isBig ? 28 : 16) * (0.65 + scale * 0.2);
+      sm.vz = Math.sin(theta) * spd;
+      sm.startScale = randRange(5.5, 10.5) * scale;
+      sm.endScale = randRange(20, isBig ? 42 : 20) * scale;
+      sm.buoyancy = randRange(8, 16);
+      sm.drag = randRange(1.1, 1.8);
+      sm.baseAlpha = randRange(0.62, 0.84);
+      sm.sprite.position.set(
+        x + randRange(-3.0, 3.0) * scale,
+        y + randRange(0, 3.5) * scale,
+        z + randRange(-3.0, 3.0) * scale
+      );
+      sm.sprite.scale.set(sm.startScale, sm.startScale, 1);
+      sm.mat.color.copy(i % 2 === 0 ? colEnemyWarm : colEnemyDark);
+      sm.mat.opacity = 0;
+      sm.sprite.visible = false;
+    }
+
+    // Sharp radiating golden-orange spark burst streaks
+    const sparkCount = isBig ? 24 : 10;
+    for (let i = 0; i < sparkCount; i++) {
+      const sp = enemySparkPool[enemySparkCursor];
+      enemySparkCursor = (enemySparkCursor + 1) % ENEMY_SPARK_COUNT;
+      const theta = Math.random() * Math.PI * 2;
+      const phi = randRange(-0.25, 1.15);
+      const spd = randRange(36, isBig ? 125 : 78) * (0.75 + scale * 0.25);
+      sp.active = true;
+      sp.age = 0;
+      sp.life = randRange(0.28, isBig ? 0.72 : 0.38);
+      sp.vx = Math.cos(theta) * Math.cos(phi) * spd;
+      sp.vy = Math.sin(phi) * spd + (isBig ? 18 : 8);
+      sp.vz = Math.sin(theta) * Math.cos(phi) * spd;
+      sp.scale = randRange(0.85, isBig ? 2.1 : 1.1);
+      sp.mesh.position.set(x, y, z);
+      sp.mesh.scale.set(sp.scale * 0.7, sp.scale * 0.7, sp.scale * 1.4);
+      sp.mat.color.setHex(i % 3 === 0 ? 0xfff7c2 : i % 2 === 0 ? 0xffc23d : 0xff6e1f);
+      sp.mat.opacity = 1;
+      sp.mesh.visible = true;
+    }
+
+    // Huge white ocean splash plumes & concentric sea rings for naval blasts!
+    if (isBig && isNearWater) {
+      const splashCount = 16;
+      for (let i = 0; i < splashCount; i++) {
+        const pl = enemySplashPool[enemySplashCursor];
+        enemySplashCursor = (enemySplashCursor + 1) % ENEMY_SPLASH_COUNT;
+        const ang = (i / splashCount) * Math.PI * 2 + randRange(-0.18, 0.18);
+        const radSpd = randRange(12, 34);
+        pl.active = true;
+        pl.age = 0;
+        pl.life = randRange(0.9, 1.55);
+        pl.vx = Math.cos(ang) * radSpd;
+        pl.vy = randRange(24, 58) * (i % 3 === 0 ? 1.25 : 0.9);
+        pl.vz = Math.sin(ang) * radSpd;
+        pl.startScale = randRange(7, 12);
+        pl.endScale = randRange(22, 38);
+        pl.baseAlpha = randRange(0.75, 0.94);
+        pl.sprite.position.set(
+          x + Math.cos(ang) * randRange(4, 14),
+          waterY + 1.5,
+          z + Math.sin(ang) * randRange(4, 14)
+        );
+        pl.sprite.scale.set(pl.startScale, pl.startScale * 1.35, 1);
+        pl.mat.color.copy(colSprayLight);
+        pl.mat.opacity = pl.baseAlpha;
+        pl.sprite.visible = true;
+      }
+
+      for (let r = 0; r < 2; r++) {
+        const ring = enemyRingPool[enemyRingCursor];
+        enemyRingCursor = (enemyRingCursor + 1) % ENEMY_RING_COUNT;
+        ring.active = true;
+        ring.age = -r * 0.12;
+        ring.life = 1.25 + r * 0.4;
+        ring.startScale = 12 + r * 6;
+        ring.endScale = 76 + r * 30;
+        ring.baseAlpha = r === 0 ? 0.82 : 0.56;
+        ring.mesh.position.set(x, waterY + 1.2 + r * 0.15, z);
+        ring.mesh.scale.setScalar(ring.startScale);
+        ring.mat.opacity = 0;
+        ring.mesh.visible = r === 0;
+      }
+    }
+  }
+
+  function updateCombatEffects(dt) {
+    if (enemyLightLife > 0) {
+      enemyLightLife -= dt;
+      if (enemyLightLife <= 0) {
+        enemyFlashLight.intensity = 0;
+        enemyFlashLight.visible = false;
+      } else {
+        enemyFlashLight.intensity = enemyLightPeak * Math.min(1, enemyLightLife / 0.25);
+      }
+    }
+
+    // Thick white missile smoke puffs
+    for (let i = 0; i < MISSILE_SMOKE_COUNT; i++) {
+      const p = missileSmokePool[i];
+      if (!p.active) continue;
+      p.age += dt;
+      if (p.age >= p.life) {
+        p.active = false;
+        p.sprite.visible = false;
+        continue;
+      }
+      const t = p.age / p.life;
+      p.vx *= Math.exp(-1.1 * dt);
+      p.vz *= Math.exp(-1.1 * dt);
+      p.sprite.position.x += p.vx * dt;
+      p.sprite.position.y += p.vy * dt;
+      p.sprite.position.z += p.vz * dt;
+      const easeOut = 1 - Math.pow(1 - t, 2.1);
+      const s = p.startScale + (p.endScale - p.startScale) * easeOut;
+      p.sprite.scale.set(s, s, 1);
+
+      if (t < 0.14) {
+        p.mat.color.copy(colMissileWarm).lerp(colMissileWhite, t / 0.14);
+      } else {
+        p.mat.color.copy(colMissileWhite).lerp(colMissileCool, Math.min(1, (t - 0.14) * 0.72));
+      }
+      const fadeIn = Math.min(1, t / 0.06);
+      const fadeOut = Math.pow(1 - t, 1.35);
+      p.mat.opacity = p.baseAlpha * fadeIn * fadeOut;
+    }
+
+    // Enemy fireball puffs
+    for (let i = 0; i < ENEMY_FIRE_COUNT; i++) {
+      const f = enemyFirePool[i];
+      if (!f.active) continue;
+      f.age += dt;
+      if (f.age < f.delay) continue;
+      const elapsed = f.age - f.delay;
+      if (elapsed >= f.life) {
+        f.active = false;
+        f.sprite.visible = false;
+        continue;
+      }
+      f.sprite.visible = true;
+      const t = elapsed / f.life;
+      const damp = Math.exp(-f.drag * dt);
+      f.vx *= damp;
+      f.vy = f.vy * damp + f.buoyancy * dt;
+      f.vz *= damp;
+      f.sprite.position.x += f.vx * dt;
+      f.sprite.position.y = Math.max(waterY + 1.0, f.sprite.position.y + f.vy * dt);
+      f.sprite.position.z += f.vz * dt;
+      const easeOut = 1 - Math.pow(1 - t, 2.3);
+      const s = f.startScale + (f.endScale - f.startScale) * easeOut;
+      f.sprite.scale.set(s, s, 1);
+      if (t < 0.18) {
+        tmpColor.copy(colWhiteHot).lerp(colGold, t / 0.18);
+      } else if (t < 0.56) {
+        tmpColor.copy(colGold).lerp(colOrange, (t - 0.18) / 0.38);
+      } else {
+        tmpColor.copy(colOrange).lerp(colCrimson, (t - 0.56) / 0.44);
+      }
+      f.mat.color.copy(tmpColor);
+      f.mat.opacity = (t < 0.1 ? t / 0.1 : Math.pow(1 - (t - 0.1) / 0.9, 1.4)) * 0.96;
+    }
+
+    // Enemy dark smoke billows
+    for (let i = 0; i < ENEMY_SMOKE_COUNT; i++) {
+      const sm = enemySmokePool[i];
+      if (!sm.active) continue;
+      sm.age += dt;
+      if (sm.age < sm.delay) continue;
+      const elapsed = sm.age - sm.delay;
+      if (elapsed >= sm.life) {
+        sm.active = false;
+        sm.sprite.visible = false;
+        continue;
+      }
+      sm.sprite.visible = true;
+      const t = elapsed / sm.life;
+      const damp = Math.exp(-sm.drag * dt);
+      sm.vx *= damp;
+      sm.vy = sm.vy * damp + sm.buoyancy * dt;
+      sm.vz *= damp;
+      sm.sprite.position.x += sm.vx * dt;
+      sm.sprite.position.y = Math.max(waterY + 1.2, sm.sprite.position.y + sm.vy * dt);
+      sm.sprite.position.z += sm.vz * dt;
+      const easeOut = 1 - Math.pow(1 - t, 1.9);
+      const s = sm.startScale + (sm.endScale - sm.startScale) * easeOut;
+      sm.sprite.scale.set(s, s, 1);
+      if (t < 0.25) {
+        sm.mat.color.copy(colEnemyWarm).lerp(colEnemyDark, t / 0.25);
+      } else {
+        sm.mat.color.copy(colEnemyDark).lerp(colSmokeMid, (t - 0.25) * 0.65);
+      }
+      const fadeIn = Math.min(1, t / 0.12);
+      const fadeOut = Math.pow(1 - t, 1.25);
+      sm.mat.opacity = sm.baseAlpha * fadeIn * fadeOut;
+    }
+
+    // Enemy spark bursts
+    for (let i = 0; i < ENEMY_SPARK_COUNT; i++) {
+      const sp = enemySparkPool[i];
+      if (!sp.active) continue;
+      sp.age += dt;
+      if (sp.age >= sp.life) {
+        sp.active = false;
+        sp.mesh.visible = false;
+        continue;
+      }
+      const t = sp.age / sp.life;
+      sp.vy += GRAVITY * 0.9 * dt;
+      sp.mesh.position.x += sp.vx * dt;
+      sp.mesh.position.y += sp.vy * dt;
+      sp.mesh.position.z += sp.vz * dt;
+      tmpDir.set(sp.vx, sp.vy, sp.vz);
+      if (tmpDir.lengthSq() > 0.01) {
+        tmpDir.normalize();
+        tmpQuat.setFromUnitVectors(sparkAxis, tmpDir);
+        sp.mesh.quaternion.copy(tmpQuat);
+      }
+      sp.mat.opacity = Math.pow(1 - t, 1.15);
+    }
+
+    // Naval explosion water splash plumes
+    for (let i = 0; i < ENEMY_SPLASH_COUNT; i++) {
+      const pl = enemySplashPool[i];
+      if (!pl.active) continue;
+      pl.age += dt;
+      if (pl.age >= pl.life) {
+        pl.active = false;
+        pl.sprite.visible = false;
+        continue;
+      }
+      const t = pl.age / pl.life;
+      pl.vy += GRAVITY * 1.15 * dt;
+      pl.vx *= Math.exp(-1.1 * dt);
+      pl.vz *= Math.exp(-1.1 * dt);
+      pl.sprite.position.x += pl.vx * dt;
+      pl.sprite.position.y = Math.max(waterY + 0.8, pl.sprite.position.y + pl.vy * dt);
+      pl.sprite.position.z += pl.vz * dt;
+      const easeOut = 1 - Math.pow(1 - t, 1.9);
+      const s = pl.startScale + (pl.endScale - pl.startScale) * easeOut;
+      pl.sprite.scale.set(s * 0.95, s * 1.32, 1);
+      pl.mat.opacity = pl.baseAlpha * Math.pow(1 - t, 1.35);
+    }
+
+    // Naval explosion sea ripple rings
+    for (let i = 0; i < ENEMY_RING_COUNT; i++) {
+      const r = enemyRingPool[i];
+      if (!r.active) continue;
+      r.age += dt;
+      if (r.age < 0) continue;
+      if (r.age >= r.life) {
+        r.active = false;
+        r.mesh.visible = false;
+        continue;
+      }
+      r.mesh.visible = true;
+      const t = r.age / r.life;
+      const easeOut = 1 - Math.pow(1 - t, 2.2);
+      r.mesh.scale.setScalar(r.startScale + (r.endScale - r.startScale) * easeOut);
+      r.mat.opacity = r.baseAlpha * Math.pow(1 - t, 1.55);
+    }
   }
 
   /**
@@ -836,61 +1398,61 @@ export function createEffects(THREE, scene, textures, config) {
     const carryVy = vy * carryScale * 0.25 + 6;
     const carryVz = vz * carryScale * 0.58 + nz * 16;
 
-    // Compact blinding flash core (does not wash out fireball or wreckage)
+    // Compact warm flash core (lets blazing orange fireball & wreckage dominate)
     flashCore.position.set(x + nx * 0.8, y + 0.5, z + nz * 0.8);
-    flashCore.scale.set(4.2, 4.2, 1);
-    flashCoreMat.opacity = 0.95;
+    flashCore.scale.set(3.2, 3.2, 1);
+    flashCoreMat.opacity = 0.72;
     flashCore.visible = true;
 
     flashHalo.position.set(x + nx * 0.8, y + 0.5, z + nz * 0.8);
-    flashHalo.scale.set(8.5, 8.5, 1);
-    flashHaloMat.opacity = 0.88;
+    flashHalo.scale.set(10.5, 10.5, 1);
+    flashHaloMat.opacity = 0.94;
     flashHalo.visible = true;
 
-    // Expanding thin Fresnel rim-only Mach shockwave shell + vertical/horizontal rings
+    // Very subtle thin amber rim shockwave (zero sharp white ring)
     shockDome.position.set(x, y, z);
-    shockDome.scale.setScalar(2.2);
-    shockDomeAlphaU.value = 0.72;
+    shockDome.scale.setScalar(2.0);
+    shockDomeAlphaU.value = 0.12;
     shockDome.visible = true;
 
     shockAirRing.position.set(x + nx * 1.2, y, z + nz * 1.2);
     shockAirRing.lookAt(x - carryVx, y, z - carryVz);
     shockAirRing.scale.setScalar(2.2);
-    shockAirMat.opacity = 0.88;
+    shockAirMat.opacity = 0.28;
     shockAirRing.visible = true;
 
     shockWaterRing.position.set(x, waterY + 0.78, z);
     shockWaterRing.scale.setScalar(3.5);
-    shockWaterMat.opacity = 0.68;
+    shockWaterMat.opacity = 0.62;
     shockWaterRing.visible = true;
 
     // Intense pulsing warm explosion PointLight
     flashLight.position.set(x + nx * 2.5, y + 2.2, z + nz * 2.5);
-    flashLight.intensity = 125;
+    flashLight.intensity = 155;
     flashLight.visible = true;
 
     // Initial ocean blast plume underneath the low-altitude impact
     triggerWaterSplash(x + carryVx * 0.14, z + carryVz * 0.14, 1.35, carryVx * 0.6, carryVz * 0.6);
 
-    // Stage 2: Rich multi-layered fireball billows
-    for (let i = 0; i < 32; i++) {
+    // Stage 2: Rich multi-layered blazing orange-yellow-red fireball billows
+    for (let i = 0; i < 36; i++) {
       const theta = Math.random() * Math.PI * 2;
       const phi = Math.acos(randRange(-0.75, 0.98));
-      const speed = i < 6 ? randRange(3, 12) : randRange(12, 42);
-      const isCore = i < 6;
-      const delay = isCore ? 0 : randRange(0, 0.14);
+      const speed = i < 8 ? randRange(3, 14) : randRange(12, 44);
+      const isCore = i < 8;
+      const delay = isCore ? 0 : randRange(0, 0.12);
       spawnFirePuff(
-        x + randRange(-1.8, 1.8),
-        y + randRange(-1.2, 1.2),
-        z + randRange(-1.8, 1.8),
+        x + randRange(-2.2, 2.2),
+        y + randRange(-1.4, 1.6),
+        z + randRange(-2.2, 2.2),
         Math.sin(phi) * Math.cos(theta) * speed + nx * randRange(4, 18) + carryVx * 0.45,
-        Math.abs(Math.cos(phi)) * speed * 0.9 + randRange(4, 14),
+        Math.abs(Math.cos(phi)) * speed * 0.95 + randRange(5, 16),
         Math.sin(phi) * Math.sin(theta) * speed * 0.85 + nz * randRange(4, 18) + carryVz * 0.45,
-        isCore ? randRange(4.8, 7.6) : randRange(2.4, 4.8),
-        isCore ? randRange(17, 24) : randRange(9.5, 16.5),
-        isCore ? randRange(0.55, 0.82) : randRange(0.52, 1.05),
+        isCore ? randRange(6.2, 9.8) : randRange(3.4, 6.2),
+        isCore ? randRange(21, 30) : randRange(12.5, 22.0),
+        isCore ? randRange(0.65, 0.96) : randRange(0.58, 1.15),
         delay,
-        randRange(1.8, 3.1)
+        randRange(1.7, 2.9)
       );
     }
 
@@ -1020,30 +1582,30 @@ export function createEffects(THREE, scene, textures, config) {
     crashElapsed += simDt;
     let anyAlive = false;
 
-    // Flash core & halo (compact punch so orange fireball & spinning wreckage shine clearly)
+    // Flash core & halo (compact punch so blazing orange fireball & wreckage dominate)
     if (flashCore.visible) {
-      const t = Math.min(1, crashElapsed / 0.14);
-      const s = 4.2 + (1 - Math.pow(1 - t, 3)) * 12;
+      const t = Math.min(1, crashElapsed / 0.12);
+      const s = 3.2 + (1 - Math.pow(1 - t, 3)) * 10;
       flashCore.scale.set(s, s, 1);
-      flashCoreMat.opacity = Math.pow(1 - t, 2.0) * 0.92;
+      flashCoreMat.opacity = Math.pow(1 - t, 2.2) * 0.72;
       if (t >= 1) flashCore.visible = false;
       else anyAlive = true;
     }
 
     if (flashHalo.visible) {
-      const t = Math.min(1, crashElapsed / 0.26);
-      const s = 8.5 + (1 - Math.pow(1 - t, 2.4)) * 20;
+      const t = Math.min(1, crashElapsed / 0.32);
+      const s = 10.5 + (1 - Math.pow(1 - t, 2.4)) * 24;
       flashHalo.scale.set(s, s, 1);
-      flashHaloMat.opacity = Math.pow(1 - t, 1.8) * 0.85;
+      flashHaloMat.opacity = Math.pow(1 - t, 1.7) * 0.94;
       if (t >= 1) flashHalo.visible = false;
       else anyAlive = true;
     }
 
-    // Pulsing explosion light illuminating canyon walls & water
+    // Pulsing explosion light illuminating islands & water
     if (flashLight.visible) {
-      const t = Math.min(1, crashElapsed / 0.95);
+      const t = Math.min(1, crashElapsed / 1.05);
       const flicker = 0.85 + 0.15 * Math.sin(crashElapsed * 58) + 0.1 * Math.cos(crashElapsed * 39);
-      flashLight.intensity = 125 * Math.pow(1 - t, 2.0) * flicker;
+      flashLight.intensity = 155 * Math.pow(1 - t, 1.9) * flicker;
       if (t >= 1) {
         flashLight.intensity = 0;
         flashLight.visible = false;
@@ -1052,25 +1614,25 @@ export function createEffects(THREE, scene, textures, config) {
       }
     }
 
-    // Rim-only Mach shockwave shell & rings
+    // Subtle thin amber rim shockwave shell & rings
     if (shockActive) {
-      const td = Math.min(1, crashElapsed / 0.36);
+      const td = Math.min(1, crashElapsed / 0.3);
       const easeD = 1 - Math.pow(1 - td, 3);
-      shockDome.scale.setScalar(2.2 + easeD * 34);
-      shockDomeAlphaU.value = Math.pow(1 - td, 1.4) * 0.72;
+      shockDome.scale.setScalar(2.0 + easeD * 28);
+      shockDomeAlphaU.value = Math.pow(1 - td, 1.8) * 0.12;
       if (td >= 1) {
         shockDomeAlphaU.value = 0;
         shockDome.visible = false;
       }
 
-      const ta = Math.min(1, crashElapsed / 0.44);
-      shockAirRing.scale.setScalar(2.2 + (1 - Math.pow(1 - ta, 3)) * 32);
-      shockAirMat.opacity = Math.pow(1 - ta, 1.35) * 0.86;
+      const ta = Math.min(1, crashElapsed / 0.42);
+      shockAirRing.scale.setScalar(2.2 + (1 - Math.pow(1 - ta, 3)) * 30);
+      shockAirMat.opacity = Math.pow(1 - ta, 1.55) * 0.28;
       if (ta >= 1) shockAirRing.visible = false;
 
       const tw = Math.min(1, crashElapsed / 0.72);
       shockWaterRing.scale.setScalar(3.5 + (1 - Math.pow(1 - tw, 2.2)) * 46);
-      shockWaterMat.opacity = Math.pow(1 - tw, 1.5) * 0.66;
+      shockWaterMat.opacity = Math.pow(1 - tw, 1.5) * 0.62;
       if (tw >= 1) shockWaterRing.visible = false;
 
       if (tw >= 1) shockActive = false;
@@ -1402,11 +1964,40 @@ export function createEffects(THREE, scene, textures, config) {
       debrisPool[i].active = false;
       debrisPool[i].mesh.visible = false;
     }
+
+    enemyLightLife = 0;
+    enemyFlashLight.intensity = 0;
+    enemyFlashLight.visible = false;
+    for (let i = 0; i < MISSILE_SMOKE_COUNT; i++) {
+      missileSmokePool[i].active = false;
+      missileSmokePool[i].sprite.visible = false;
+    }
+    for (let i = 0; i < ENEMY_FIRE_COUNT; i++) {
+      enemyFirePool[i].active = false;
+      enemyFirePool[i].sprite.visible = false;
+    }
+    for (let i = 0; i < ENEMY_SMOKE_COUNT; i++) {
+      enemySmokePool[i].active = false;
+      enemySmokePool[i].sprite.visible = false;
+    }
+    for (let i = 0; i < ENEMY_SPARK_COUNT; i++) {
+      enemySparkPool[i].active = false;
+      enemySparkPool[i].mesh.visible = false;
+    }
+    for (let i = 0; i < ENEMY_SPLASH_COUNT; i++) {
+      enemySplashPool[i].active = false;
+      enemySplashPool[i].sprite.visible = false;
+    }
+    for (let i = 0; i < ENEMY_RING_COUNT; i++) {
+      enemyRingPool[i].active = false;
+      enemyRingPool[i].mesh.visible = false;
+    }
   }
 
   function dispose() {
     reset();
     scene.remove(flightGroup);
+    scene.remove(combatGroup);
     scene.remove(crashGroup);
 
     for (let i = 0; i < SPRAY_COUNT; i++) sprayPool[i].mat.dispose();
@@ -1416,6 +2007,14 @@ export function createEffects(THREE, scene, textures, config) {
     for (let i = 0; i < SPLASH_COUNT; i++) splashPool[i].mat.dispose();
     for (let i = 0; i < WATER_RING_COUNT; i++) waterRingPool[i].mat.dispose();
     for (let i = 0; i < SPARK_COUNT; i++) sparkPool[i].mat.dispose();
+
+    for (let i = 0; i < MISSILE_SMOKE_COUNT; i++) missileSmokePool[i].mat.dispose();
+    for (let i = 0; i < ENEMY_FIRE_COUNT; i++) enemyFirePool[i].mat.dispose();
+    for (let i = 0; i < ENEMY_SMOKE_COUNT; i++) enemySmokePool[i].mat.dispose();
+    for (let i = 0; i < ENEMY_SPARK_COUNT; i++) enemySparkPool[i].mat.dispose();
+    for (let i = 0; i < ENEMY_SPLASH_COUNT; i++) enemySplashPool[i].mat.dispose();
+    for (let i = 0; i < ENEMY_RING_COUNT; i++) enemyRingPool[i].mat.dispose();
+    enemySparkGeo.dispose();
 
     scrapeGeo.dispose();
     domeGeo.dispose();
@@ -1437,6 +2036,8 @@ export function createEffects(THREE, scene, textures, config) {
 
   return {
     updateFlightEffects,
+    spawnSmokePuff: spawnMissileSmokePuff,
+    spawnEnemyExplosion,
     triggerCrash,
     updateCrash,
     triggerWaterSplash,

@@ -6,21 +6,28 @@ import { createTrack } from './track.js';
 import { createTextures, disposeTextures } from './textures.js';
 import { createJet } from './jet.js';
 import { createEnvironment } from './environment.js';
+import { createCombat } from './combat.js';
 import { createAudio } from './audio.js';
 import { createEffects } from './effects.js';
 
 // --- DOM Elements ---
 const canvas = document.getElementById('game-canvas');
 const speedVignetteEl = document.getElementById('speed-vignette');
+const damageVignetteEl = document.getElementById('damage-vignette');
 const flashOverlay = document.getElementById('flash-overlay');
 const titleScreen = document.getElementById('title-screen');
 const hud = document.getElementById('hud');
+const targetOverlayEl = document.getElementById('target-overlay');
+const crosshairEl = document.getElementById('crosshair');
+const hpBarFillEl = document.getElementById('hp-bar-fill');
 const gameoverScreen = document.getElementById('gameover-screen');
 const distanceValueEl = document.getElementById('distance-value');
 const speedValueEl = document.getElementById('speed-value');
+const killsValueEl = document.getElementById('kills-value');
 const biomeToastEl = document.getElementById('biome-toast');
 const finalDistanceEl = document.getElementById('final-distance');
 const bestDistanceEl = document.getElementById('best-distance');
+const gameoverKillsEl = document.getElementById('gameover-kills');
 const gameoverBiomeEl = document.getElementById('gameover-biome');
 const newBestBadgeEl = document.getElementById('new-best-badge');
 const btnPlay = document.getElementById('btn-play');
@@ -31,9 +38,9 @@ const btnRight = document.getElementById('btn-right');
 const rootStyle = document.documentElement.style;
 
 // --- Storage Helpers ---
-function loadBestDistance() {
+function loadIntStorage(key) {
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEYS.BEST_DISTANCE);
+    const raw = window.localStorage.getItem(key);
     const parsed = parseInt(raw, 10);
     return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
   } catch {
@@ -41,12 +48,10 @@ function loadBestDistance() {
   }
 }
 
-function saveBestDistance(meters) {
+function saveIntStorage(key, value) {
+  if (!key) return;
   try {
-    window.localStorage.setItem(
-      STORAGE_KEYS.BEST_DISTANCE,
-      String(Math.max(0, Math.floor(meters)))
-    );
+    window.localStorage.setItem(key, String(Math.max(0, Math.floor(value))));
   } catch {
     // Ignore storage errors gracefully
   }
@@ -74,6 +79,107 @@ function getTargetDpr() {
   return Math.min(raw, isSmallOrTouch() ? 1.75 : 2.0);
 }
 
+// --- Pooled Projected Combat Target Marker DOM (zero innerHTML thrashing!) ---
+function createTargetMarkerPool(container, maxCount = 14) {
+  const pool = [];
+  if (!container) return { update: () => {}, clear: () => {} };
+
+  for (let i = 0; i < maxCount; i++) {
+    const root = document.createElement('div');
+    root.className = 'target-marker is-unlocked';
+    root.style.display = 'none';
+
+    const box = document.createElement('div');
+    box.className = 'target-box';
+
+    const tl = document.createElement('span');
+    tl.className = 'target-bracket tl';
+    const tr = document.createElement('span');
+    tr.className = 'target-bracket tr';
+    const bl = document.createElement('span');
+    bl.className = 'target-bracket bl';
+    const br = document.createElement('span');
+    br.className = 'target-bracket br';
+
+    const hp = document.createElement('div');
+    hp.className = 'enemy-hp';
+    const hpFill = document.createElement('div');
+    hpFill.className = 'enemy-hp-fill';
+    hp.appendChild(hpFill);
+
+    box.appendChild(tl);
+    box.appendChild(tr);
+    box.appendChild(bl);
+    box.appendChild(br);
+    box.appendChild(hp);
+    root.appendChild(box);
+    container.appendChild(root);
+
+    pool.push({ root, box, hpFill, visible: false });
+  }
+
+  function clear() {
+    for (let i = 0; i < pool.length; i++) {
+      const m = pool[i];
+      if (m.visible) {
+        m.visible = false;
+        m.root.style.display = 'none';
+      }
+    }
+  }
+
+  function update(targets, viewW, viewH) {
+    const count = targets ? Math.min(pool.length, targets.length) : 0;
+    for (let i = 0; i < count; i++) {
+      const t = targets[i];
+      const m = pool[i];
+      if (!t || !Number.isFinite(t.x) || !Number.isFinite(t.y)) {
+        if (m.visible) {
+          m.visible = false;
+          m.root.style.display = 'none';
+        }
+        continue;
+      }
+
+      const px = t.x * viewW;
+      const py = t.y * viewH;
+      if (px < -80 || px > viewW + 80 || py < -80 || py > viewH + 80) {
+        if (m.visible) {
+          m.visible = false;
+          m.root.style.display = 'none';
+        }
+        continue;
+      }
+
+      const isShip = t.kind === 'ship';
+      const defaultW = isShip ? 92 : 66;
+      const defaultH = isShip ? 52 : 42;
+      const bw = Math.max(44, Math.min(185, Number.isFinite(t.w) ? t.w * viewW : defaultW));
+      const bh = Math.max(30, Math.min(125, Number.isFinite(t.h) ? t.h * viewH : defaultH));
+      const hpPct = Math.max(0, Math.min(100, (t.hpRatio ?? 1) * 100));
+
+      m.root.style.display = 'block';
+      m.root.style.transform = `translate3d(${px.toFixed(1)}px, ${py.toFixed(1)}px, 0)`;
+      m.root.classList.toggle('is-locked', Boolean(t.locked));
+      m.root.classList.toggle('is-unlocked', !t.locked);
+      m.box.style.width = `${bw.toFixed(1)}px`;
+      m.box.style.height = `${bh.toFixed(1)}px`;
+      m.hpFill.style.width = `${hpPct.toFixed(1)}%`;
+      m.visible = true;
+    }
+
+    for (let i = count; i < pool.length; i++) {
+      const m = pool[i];
+      if (m.visible) {
+        m.visible = false;
+        m.root.style.display = 'none';
+      }
+    }
+  }
+
+  return { update, clear };
+}
+
 // --- Async WebGPU Boot ---
 async function boot() {
   const renderer = new THREE.WebGPURenderer({
@@ -85,7 +191,7 @@ async function boot() {
   renderer.setPixelRatio(getTargetDpr());
   renderer.setSize(window.innerWidth, window.innerHeight, false);
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
-  renderer.toneMappingExposure = 1.08;
+  renderer.toneMappingExposure = 1.06;
   renderer.shadowMap.enabled = true;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -93,16 +199,16 @@ async function boot() {
 
   const isWebGPU = Boolean(renderer.backend && renderer.backend.isWebGPUBackend);
   const backendName = isWebGPU ? 'WebGPU' : 'WebGL2';
-  console.info(`[AERO COAST v2] Active renderer backend: ${backendName}`);
+  console.info(`[AERO COAST v3] Active renderer backend: ${backendName}`);
 
   const scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x88b9dc);
+  scene.background = new THREE.Color(0x3a9df0);
 
   const camera = new THREE.PerspectiveCamera(
     CAMERA.BASE_FOV,
     window.innerWidth / Math.max(1, window.innerHeight),
-    0.5,
-    2400
+    1.0,
+    CAMERA.FAR ?? 4800
   );
 
   // Optional selective bloom on native WebGPU desktop only (bulletproof fallback otherwise)
@@ -115,27 +221,29 @@ async function boot() {
       ]);
       const scenePass = pass(scene, camera);
       const sceneColor = scenePass.getTextureNode('output');
-      const bloomPass = bloom(sceneColor, 0.24, 0.45, 0.92);
+      const bloomPass = bloom(sceneColor, 0.22, 0.42, 0.94);
       postProcessing = new THREE.PostProcessing(renderer);
       postProcessing.outputNode = sceneColor.add(bloomPass);
     } catch (err) {
-      console.warn('[AERO COAST v2] Selective bloom bypassed:', err);
+      console.warn('[AERO COAST v3] Selective bloom bypassed:', err);
       postProcessing = null;
     }
   }
 
   // --- Viewport & Responsive Adaptive FOV ---
+  let viewW = Math.max(1, window.innerWidth);
+  let viewH = Math.max(1, window.innerHeight);
   let camBaseFov = CAMERA.BASE_FOV;
   let camOffsetZAdd = 0;
   let camOffsetYAdd = 0;
 
   function updateViewport() {
-    const width = Math.max(1, window.innerWidth);
-    const height = Math.max(1, window.innerHeight);
-    const aspect = width / height;
+    viewW = Math.max(1, window.innerWidth);
+    viewH = Math.max(1, window.innerHeight);
+    const aspect = viewW / viewH;
 
     renderer.setPixelRatio(getTargetDpr());
-    renderer.setSize(width, height, false);
+    renderer.setSize(viewW, viewH, false);
     camera.aspect = aspect;
 
     if (aspect >= 1.15) {
@@ -143,12 +251,12 @@ async function boot() {
       camOffsetZAdd = 0;
       camOffsetYAdd = 0;
     } else {
-      // Smoothly widen vertical FOV on portrait phones so sweeping canyon bends & wings fit cleanly
+      // Smoothly widen vertical FOV on portrait phones so warships, wings & archipelago fit crisply
       const t = Math.min(1, Math.max(0, (1.15 - aspect) / (1.15 - 0.46)));
       const smoothT = t * t * (3 - 2 * t);
-      camBaseFov = CAMERA.BASE_FOV + smoothT * 20;
-      camOffsetZAdd = smoothT * 4.4;
-      camOffsetYAdd = smoothT * 1.4;
+      camBaseFov = CAMERA.BASE_FOV + smoothT * 18;
+      camOffsetZAdd = smoothT * 5.2;
+      camOffsetYAdd = smoothT * 1.8;
     }
 
     camera.fov = camBaseFov;
@@ -167,11 +275,11 @@ async function boot() {
       }
     }
   } catch (err) {
-    console.warn('[AERO COAST v2] Environment map setup skipped:', err);
+    console.warn('[AERO COAST v3] Environment map setup skipped:', err);
   }
 
   const config = { WORLD, JET, CAMERA, COLORS, STORAGE_KEYS };
-  let runSeed = 202607;
+  let runSeed = 202609;
   const track = createTrack(runSeed);
   const environment = createEnvironment(THREE, scene, textures, track, config);
   const jet = createJet(THREE, textures, config);
@@ -180,8 +288,10 @@ async function boot() {
     scene.add(jet.trailGroup);
   }
 
+  const combat = createCombat(THREE, scene, textures, track, config);
   const effects = createEffects(THREE, scene, textures, config);
   const audio = createAudio();
+  const targetMarkers = createTargetMarkerPool(targetOverlayEl, 14);
 
   // --- Pre-allocated scratch objects (zero GC per frame) ---
   const sampleJet = {};
@@ -197,7 +307,8 @@ async function boot() {
 
   // --- Game State ---
   let state = 'title'; // 'title' | 'playing' | 'gameover'
-  let bestDistance = loadBestDistance();
+  let bestDistance = loadIntStorage(STORAGE_KEYS.BEST_DISTANCE);
+  let bestKills = loadIntStorage(STORAGE_KEYS.BEST_KILLS || 'aero_coast_v3_best_kills');
   let trackS = 0;
   let currentSpeed = WORLD.BASE_SPEED;
   let speedRatio = 0;
@@ -207,9 +318,12 @@ async function boot() {
 
   let displayedDistance = -1;
   let displayedSpeed = -1;
+  let displayedKills = -1;
+  let displayedHpPct = -1;
   let currentBiomeId = '';
-  let currentBiomeName = 'AMALFI COAST';
+  let currentBiomeName = 'TROPICAL ARCHIPELAGO';
   let biomeToastTimer = 0;
+  let damagePulse = 0;
 
   let totalTime = 0;
   let playElapsed = 0;
@@ -220,6 +334,7 @@ async function boot() {
   let lastFrameTime = performance.now();
   let rafId = 0;
   let isContextLost = false;
+  let lastHudSnapshot = null;
 
   // --- Camera State ---
   let camPosX = 0;
@@ -247,41 +362,53 @@ async function boot() {
     titleCameraBlend = isTitle ? 1 : 0;
     const lat = jet.getLateralOffset();
     camHeading = sampleJet.yaw;
-    camLat = lat * CAMERA.FOLLOW_LAT_FACTOR;
+    camLat = lat * (CAMERA.FOLLOW_LAT_FACTOR ?? 0.72);
     camPosX = sampleCam.x + sampleCam.rx * camLat;
-    camPosY = WORLD.ALTITUDE + CAMERA.OFFSET_Y + camOffsetYAdd + (isTitle ? 1.5 : 0);
+    camPosY = WORLD.ALTITUDE + CAMERA.OFFSET_Y + camOffsetYAdd + (isTitle ? 1.8 : 0);
     camPosZ = sampleCam.z + sampleCam.rz * camLat;
     camRoll = 0;
-    camFov = camBaseFov + (isTitle ? 2 : 0);
+    camFov = camBaseFov + (isTitle ? 1.5 : 0);
     camShake = 0;
   }
 
   // --- UI Helpers ---
-  function updateTelemetryUI(s, speed) {
+  function updateTelemetryUI(s, speed, kills, hp, maxHp) {
     const intMeters = Math.max(0, Math.floor(s));
-    if (intMeters !== displayedDistance) {
+    if (intMeters !== displayedDistance && distanceValueEl) {
       displayedDistance = intMeters;
       distanceValueEl.textContent = formatMeters(intMeters);
     }
 
-    const kmh = Math.round(speed * 3.6);
-    if (kmh !== displayedSpeed && speedValueEl) {
-      displayedSpeed = kmh;
-      speedValueEl.textContent = `${kmh} km/h`;
+    const mps = Math.round(speed);
+    if (mps !== displayedSpeed && speedValueEl) {
+      displayedSpeed = mps;
+      speedValueEl.textContent = `${mps} m/s`;
+    }
+
+    if (kills !== displayedKills && killsValueEl) {
+      displayedKills = kills;
+      killsValueEl.textContent = String(kills);
+    }
+
+    if (hpBarFillEl) {
+      const pct = Math.max(0, Math.min(100, (hp / Math.max(1, maxHp)) * 100));
+      const rounded = Math.round(pct);
+      if (rounded !== displayedHpPct) {
+        displayedHpPct = rounded;
+        hpBarFillEl.style.width = `${pct.toFixed(1)}%`;
+        hpBarFillEl.classList.toggle('is-warn', pct > 28 && pct <= 55);
+        hpBarFillEl.classList.toggle('is-crit', pct <= 28);
+      }
     }
   }
 
   function showBiomeToast(name, accent) {
     if (!biomeToastEl) return;
     biomeToastEl.textContent = name;
-    if (accent) {
-      biomeToastEl.style.borderColor = accent;
-    } else {
-      biomeToastEl.style.borderColor = '';
-    }
+    biomeToastEl.style.borderColor = accent || '';
     biomeToastEl.classList.remove('hidden');
     biomeToastEl.classList.add('is-visible');
-    biomeToastTimer = 2.4;
+    biomeToastTimer = 1.75;
   }
 
   function hideBiomeToast() {
@@ -314,15 +441,18 @@ async function boot() {
     if (speedVignetteEl) {
       rootStyle.setProperty(
         '--speed-intensity',
-        (state === 'playing' ? 0.35 + speedRatioVal * 0.65 : 0.12).toFixed(3)
+        (state === 'playing' ? 0.34 + speedRatioVal * 0.66 : 0.1).toFixed(3)
       );
     }
     const scrapeStrength =
-      state === 'playing' && wallProxVal > 0.62
-        ? Math.min(1, (wallProxVal - 0.62) / 0.38)
+      state === 'playing' && wallProxVal > 0.64
+        ? Math.min(1, (wallProxVal - 0.64) / 0.36)
         : 0;
     rootStyle.setProperty('--scrape-left', (side < 0 ? scrapeStrength : 0).toFixed(3));
     rootStyle.setProperty('--scrape-right', (side > 0 ? scrapeStrength : 0).toFixed(3));
+    if (damageVignetteEl) {
+      rootStyle.setProperty('--damage-pulse', damagePulse.toFixed(3));
+    }
   }
 
   function triggerImpactFlash() {
@@ -330,6 +460,7 @@ async function boot() {
       window.clearTimeout(flashTimeoutId);
       flashTimeoutId = 0;
     }
+    if (!flashOverlay) return;
     flashOverlay.classList.add('is-flashing');
     flashTimeoutId = window.setTimeout(() => {
       flashOverlay.classList.remove('is-flashing');
@@ -343,6 +474,8 @@ async function boot() {
     hud.classList.add('hidden');
     gameoverScreen.classList.remove('active');
     gameoverScreen.classList.add('hidden');
+    if (targetOverlayEl) targetOverlayEl.style.display = 'none';
+    targetMarkers.clear();
     hideBiomeToast();
     updateEdgeOverlays(0, 0, 1);
   }
@@ -353,12 +486,86 @@ async function boot() {
     gameoverScreen.classList.remove('active');
     gameoverScreen.classList.add('hidden');
     hud.classList.remove('hidden');
+    if (targetOverlayEl) targetOverlayEl.style.display = 'block';
   }
 
   function revealGameoverCard() {
     gameoverShown = true;
     gameoverScreen.classList.remove('hidden');
     gameoverScreen.classList.add('active');
+  }
+
+  function processCombatEvents() {
+    const events = combat.drainEvents ? combat.drainEvents() : null;
+    if (!events || !events.length) return;
+
+    for (let i = 0; i < events.length; i++) {
+      const ev = events[i];
+      if (!ev) continue;
+      switch (ev.type) {
+        case 'smoke_puff':
+          effects.spawnSmokePuff(ev.x, ev.y, ev.z, ev.scale ?? 1.0);
+          break;
+        case 'lock':
+          if (state === 'playing' && typeof audio.playLockTone === 'function') {
+            audio.playLockTone();
+          }
+          break;
+        case 'missile_launch':
+          if (state === 'playing' && typeof audio.playMissileLaunch === 'function') {
+            audio.playMissileLaunch();
+          }
+          if (state === 'playing') {
+            camShake = Math.max(camShake, 0.12);
+          }
+          break;
+        case 'enemy_hit':
+          effects.spawnEnemyExplosion(ev.x, ev.y, ev.z, false);
+          if (state === 'playing') {
+            camShake = Math.max(camShake, 0.16);
+          }
+          break;
+        case 'enemy_destroyed':
+          effects.spawnEnemyExplosion(ev.x, ev.y, ev.z, true);
+          if (state === 'playing') {
+            if (typeof audio.playEnemyExplosion === 'function') {
+              audio.playEnemyExplosion(ev.kind === 'ship');
+            }
+            camShake = Math.max(camShake, ev.kind === 'ship' ? 0.42 : 0.28);
+          }
+          break;
+        case 'player_hit':
+          if (state === 'playing') {
+            damagePulse = 1.0;
+            camShake = Math.max(camShake, 0.56);
+            if (typeof audio.playHitDamage === 'function') {
+              audio.playHitDamage();
+            }
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+
+  function updateCombatHudOverlay() {
+    const hudState = combat.getHudState ? combat.getHudState(camera) : null;
+    lastHudSnapshot = hudState;
+    if (crosshairEl) {
+      crosshairEl.classList.toggle('is-locked', Boolean(combat.isLocked && combat.isLocked()));
+    }
+    if (state !== 'playing') {
+      targetMarkers.clear();
+      return;
+    }
+    if (hudState && Array.isArray(hudState.projectedTargets)) {
+      targetMarkers.update(hudState.projectedTargets, viewW, viewH);
+    } else if (hudState && Array.isArray(hudState.targets)) {
+      targetMarkers.update(hudState.targets, viewW, viewH);
+    } else {
+      targetMarkers.clear();
+    }
   }
 
   // --- Bulletproof Input Tracking (Desktop + Multi-Touch Pointer) ---
@@ -371,8 +578,8 @@ async function boot() {
     const leftHeld = state === 'playing' && (leftKeys.size > 0 || leftPointers.size > 0);
     const rightHeld = state === 'playing' && (rightKeys.size > 0 || rightPointers.size > 0);
     jet.setInput(leftHeld, rightHeld);
-    btnLeft.classList.toggle('is-pressed', leftHeld);
-    btnRight.classList.toggle('is-pressed', rightHeld);
+    if (btnLeft) btnLeft.classList.toggle('is-pressed', leftHeld);
+    if (btnRight) btnRight.classList.toggle('is-pressed', rightHeld);
   }
 
   function clearAllInputs() {
@@ -384,6 +591,7 @@ async function boot() {
   }
 
   function bindSteerButton(btn, pointerSet) {
+    if (!btn) return;
     const addPointer = (e) => {
       e.preventDefault();
       audio.unlock();
@@ -445,6 +653,10 @@ async function boot() {
       } else if (code === 'ArrowRight' || code === 'KeyD') {
         rightKeys.add(code);
         syncInputState();
+      } else if (!e.repeat && code === 'Space') {
+        if (typeof combat.fireManualSalvo === 'function') {
+          combat.fireManualSalvo(jet);
+        }
       }
     } else if (!e.repeat && (code === 'Space' || code === 'Enter')) {
       if (state === 'title') {
@@ -486,7 +698,7 @@ async function boot() {
       window.clearTimeout(flashTimeoutId);
       flashTimeoutId = 0;
     }
-    flashOverlay.classList.remove('is-flashing');
+    if (flashOverlay) flashOverlay.classList.remove('is-flashing');
 
     if (isRestart) {
       runSeed = (runSeed + 7919) >>> 0;
@@ -500,9 +712,12 @@ async function boot() {
     wallProximity = 0;
     wallSide = 1;
     timeScale = 1.0;
+    damagePulse = 0;
 
     displayedDistance = -1;
     displayedSpeed = -1;
+    displayedKills = -1;
+    displayedHpPct = -1;
     currentBiomeId = '';
     playElapsed = 0;
     hitstopTimer = 0;
@@ -514,6 +729,8 @@ async function boot() {
     jet.reset();
     jet.setVisible(true);
     environment.reset();
+    combat.reset();
+    targetMarkers.clear();
 
     track.sample(0, sampleJet);
     jet.applyTrackPose(sampleJet, totalTime);
@@ -522,14 +739,16 @@ async function boot() {
     if (isRestart) {
       snapCameraToTrack(0, false);
     } else {
-      titleCameraBlend = 0.72;
+      titleCameraBlend = 0.65;
     }
 
     environment.update(0, 0, jetWorldPos, 0, currentSpeed, totalTime);
+    combat.update(0.016, 0, jet, camera, totalTime, true);
+    processCombatEvents();
     syncBiomeAt(0, false);
-    showBiomeToast(currentBiomeName, environment.getCurrentBiome(0)?.accent);
+    hideBiomeToast();
 
-    updateTelemetryUI(0, currentSpeed);
+    updateTelemetryUI(0, currentSpeed, combat.getKills(), combat.getHp(), combat.getMaxHp());
     updateEdgeOverlays(0, 0, 1);
     showPlayingHud();
 
@@ -538,10 +757,10 @@ async function boot() {
     lastFrameTime = performance.now();
   }
 
-  // --- Dramatic Slow-Motion Wall Crash ---
-  function triggerGameOver(hit) {
+  // --- Dramatic Slow-Motion Crash / Shot-Down Sequence ---
+  function triggerGameOver(hit, reason = 'wall') {
     state = 'gameover';
-    hitstopTimer = 0.055; // crisp 55ms impact hitstop
+    hitstopTimer = 0.055;
     crashRealElapsed = 0;
     timeScale = 0.26;
     gameoverShown = false;
@@ -557,24 +776,27 @@ async function boot() {
 
     const latVel = jet.getLateralVel();
     impactVel.set(
-      sampleJet.tx * currentSpeed + sampleJet.rx * latVel,
-      2.5,
-      sampleJet.tz * currentSpeed + sampleJet.rz * latVel
+      sampleJet.tx * Math.min(260, currentSpeed) + sampleJet.rx * latVel,
+      reason === 'hp' ? -4 : 2.5,
+      sampleJet.tz * Math.min(260, currentSpeed) + sampleJet.rz * latVel
     );
 
     if (hit && Number.isFinite(hit.nx)) {
-      impactNormal.set(hit.nx, hit.ny ?? 0.12, hit.nz ?? 0);
+      impactNormal.set(hit.nx, hit.ny ?? 0.14, hit.nz ?? 0);
     } else {
       const sSign = jet.getLateralOffset() >= 0 ? -1 : 1;
-      impactNormal.set(sampleJet.rx * sSign, 0.15, sampleJet.rz * sSign);
+      impactNormal.set(sampleJet.rx * sSign, 0.25, sampleJet.rz * sSign);
     }
 
     crashOrbitBaseHeading = sampleJet.yaw;
     crashOrbitSide = (hit?.side ?? (jet.getLateralOffset() >= 0 ? 1 : -1)) >= 0 ? -1 : 1;
 
     clearAllInputs();
+    damagePulse = 0;
     updateEdgeOverlays(0, 0, 1);
     hideBiomeToast();
+    if (targetOverlayEl) targetOverlayEl.style.display = 'none';
+    targetMarkers.clear();
 
     const wreckageParts =
       typeof jet.detachWreckageParts === 'function' ? jet.detachWreckageParts() : [];
@@ -589,26 +811,34 @@ async function boot() {
     audio.setState('gameover');
 
     const finalMeters = Math.max(0, Math.floor(trackS));
+    const finalKills = combat.getKills ? combat.getKills() : 0;
     const isNewBest = finalMeters > bestDistance;
     if (isNewBest) {
       bestDistance = finalMeters;
-      saveBestDistance(bestDistance);
+      saveIntStorage(STORAGE_KEYS.BEST_DISTANCE, bestDistance);
+    }
+    if (finalKills > bestKills) {
+      bestKills = finalKills;
+      saveIntStorage(STORAGE_KEYS.BEST_KILLS || 'aero_coast_v3_best_kills', bestKills);
     }
 
-    finalDistanceEl.textContent = `${formatMeters(finalMeters)} m`;
-    bestDistanceEl.textContent = `${formatMeters(bestDistance)} m`;
-    if (gameoverBiomeEl) {
-      gameoverBiomeEl.textContent = currentBiomeName;
-    }
-    newBestBadgeEl.classList.toggle('hidden', !isNewBest);
+    if (finalDistanceEl) finalDistanceEl.textContent = `${formatMeters(finalMeters)} m`;
+    if (bestDistanceEl) bestDistanceEl.textContent = `${formatMeters(bestDistance)} m`;
+    if (gameoverKillsEl) gameoverKillsEl.textContent = `${finalKills}`;
+    if (gameoverBiomeEl) gameoverBiomeEl.textContent = currentBiomeName;
+    if (newBestBadgeEl) newBestBadgeEl.classList.toggle('hidden', !isNewBest);
   }
 
-  btnPlay.addEventListener('click', () => {
-    if (state === 'title') startGame(false);
-  });
-  btnRestart.addEventListener('click', () => {
-    if (state === 'gameover') startGame(true);
-  });
+  if (btnPlay) {
+    btnPlay.addEventListener('click', () => {
+      if (state === 'title') startGame(false);
+    });
+  }
+  if (btnRestart) {
+    btnRestart.addEventListener('click', () => {
+      if (state === 'gameover') startGame(true);
+    });
+  }
 
   canvas.addEventListener('webglcontextlost', (e) => {
     e.preventDefault();
@@ -620,23 +850,22 @@ async function boot() {
     lastFrameTime = performance.now();
   });
 
-  // --- Curving High-Speed Chase Camera + Slow-Mo Orbit ---
+  // --- Sweeping High-Speed Chase Camera + Slow-Mo Orbit ---
   function updateCamera(dt) {
     if (state === 'gameover') {
-      // Dramatic sweeping pull-back & orbit framing spinning parts, fireball & water splashes!
       const t = crashRealElapsed;
       const pull = Math.min(1, t / 1.4);
       const easedPull = 1 - Math.pow(1 - pull, 2.3);
 
       const orbitAngle = crashOrbitBaseHeading + crashOrbitSide * (0.28 + easedPull * 0.62);
-      const dist = 20 + easedPull * 18 + camOffsetZAdd;
-      const height = 6.5 + easedPull * 9.5 + camOffsetYAdd;
+      const dist = 24 + easedPull * 22 + camOffsetZAdd;
+      const height = 8 + easedPull * 11 + camOffsetYAdd;
 
       const forwardX = -Math.sin(orbitAngle);
       const forwardZ = -Math.cos(orbitAngle);
 
       const targetX = impactPos.x - forwardX * dist;
-      const targetY = Math.max(WORLD.WATER_Y + 4.5, impactPos.y + height);
+      const targetY = Math.max(WORLD.WATER_Y + 5.5, impactPos.y + height);
       const targetZ = impactPos.z - forwardZ * dist;
 
       const k = 1 - Math.exp(-3.4 * dt);
@@ -647,14 +876,14 @@ async function boot() {
       camFov += (camBaseFov - 2 - camFov) * (1 - Math.exp(-3.2 * dt));
 
       camShake = Math.max(0, camShake - dt * 1.45);
-      const shakeAmp = camShake * camShake * 1.65;
+      const shakeAmp = camShake * camShake * 2.1;
       const sx = (Math.sin(totalTime * 62) + Math.cos(totalTime * 41)) * 0.5 * shakeAmp;
       const sy = (Math.cos(totalTime * 57) + Math.sin(totalTime * 35)) * 0.5 * shakeAmp;
 
       camera.position.set(camPosX + sx, camPosY + sy, camPosZ);
       lookTarget.set(
         impactPos.x + sx * 0.35,
-        Math.max(WORLD.WATER_Y + 3.0, impactPos.y * 0.72 + 2.2) + sy * 0.35,
+        Math.max(WORLD.WATER_Y + 3.2, impactPos.y * 0.72 + 2.4) + sy * 0.35,
         impactPos.z
       );
       camera.lookAt(lookTarget);
@@ -668,23 +897,20 @@ async function boot() {
       titleCameraBlend += (blendTarget - titleCameraBlend) * (1 - Math.exp(-3.4 * dt));
 
       track.sample(trackS, sampleJet);
-      const offsetZ = CAMERA.OFFSET_Z + camOffsetZAdd + titleCameraBlend * 3.0;
+      const offsetZ = CAMERA.OFFSET_Z + camOffsetZAdd + titleCameraBlend * 3.8;
       track.sample(Math.max(0, trackS - offsetZ), sampleCam);
-      track.sample(trackS + CAMERA.LOOK_AHEAD_DIST, sampleLook);
+      track.sample(trackS + (CAMERA.LOOK_AHEAD_DIST ?? 340), sampleLook);
 
-      // Smooth heading around sweeping left & right bends
-      const hStep = 1 - Math.exp(-CAMERA.HEADING_SMOOTH * dt);
+      const hStep = 1 - Math.exp(-(CAMERA.HEADING_SMOOTH ?? 6.2) * dt);
       camHeading += wrapAngleDiff(sampleJet.yaw, camHeading) * hStep;
 
-      // Follow lateral offset with crisp lag
-      const latTarget = latOffset * CAMERA.FOLLOW_LAT_FACTOR;
-      camLat += (latTarget - camLat) * (1 - Math.exp(-CAMERA.FOLLOW_LAT_SMOOTH * dt));
+      const latTarget = latOffset * (CAMERA.FOLLOW_LAT_FACTOR ?? 0.72);
+      camLat += (latTarget - camLat) * (1 - Math.exp(-(CAMERA.FOLLOW_LAT_SMOOTH ?? 7.5) * dt));
 
-      const swayX = titleCameraBlend * Math.sin(totalTime * 0.48) * 2.4;
-      const swayY = titleCameraBlend * Math.cos(totalTime * 0.34) * 0.55;
+      const swayX = titleCameraBlend * Math.sin(totalTime * 0.44) * 6.5;
+      const swayY = titleCameraBlend * Math.cos(totalTime * 0.32) * 1.1;
 
-      // Blend track spline chase point with heading-projected offset so camera stays inside canyon
-      const maxCamLat = Math.max(4, sampleCam.halfWidth - 4.2);
+      const maxCamLat = Math.max(20, sampleCam.halfWidth - 14);
       const clampedLat = Math.max(-maxCamLat, Math.min(maxCamLat, camLat + swayX));
 
       const splineCamX = sampleCam.x + sampleCam.rx * clampedLat;
@@ -695,40 +921,46 @@ async function boot() {
       const projCamZ = jetWorldPos.z - projFwdZ * offsetZ;
 
       tmpCamTarget.set(
-        splineCamX * 0.68 + projCamX * 0.32,
-        jetWorldPos.y + CAMERA.OFFSET_Y + camOffsetYAdd + titleCameraBlend * 1.45 + swayY,
-        splineCamZ * 0.68 + projCamZ * 0.32
+        splineCamX * 0.55 + projCamX * 0.45,
+        jetWorldPos.y + CAMERA.OFFSET_Y + camOffsetYAdd + titleCameraBlend * 1.8 + swayY,
+        splineCamZ * 0.55 + projCamZ * 0.45
       );
 
-      const posSmooth = 1 - Math.exp(-16.0 * dt);
+      const posSmooth = 1 - Math.exp(-18.0 * dt);
       camPosX += (tmpCamTarget.x - camPosX) * posSmooth;
-      camPosY += (tmpCamTarget.y - camPosY) * (1 - Math.exp(-7.5 * dt));
+      camPosY += (tmpCamTarget.y - camPosY) * posSmooth;
       camPosZ += (tmpCamTarget.z - camPosZ) * posSmooth;
 
-      // Subtle high-speed airframe vibration jitter proportional to speed & wall proximity
+      // Subtle high-speed airframe vibration + crisp hit/explosion shake decay
+      camShake = Math.max(0, camShake - dt * 2.4);
+      const shakeAmp = camShake * camShake * 1.8;
       const vibeAmp =
-        state === 'playing' ? speedRatio * 0.055 + wallProximity * wallProximity * 0.22 : 0;
-      const vx = Math.sin(totalTime * 54) * vibeAmp;
-      const vy = Math.cos(totalTime * 47) * vibeAmp;
+        state === 'playing' ? 0.04 + speedRatio * 0.08 + wallProximity * wallProximity * 0.16 : 0;
+      const vx =
+        Math.sin(totalTime * 54) * vibeAmp +
+        (Math.sin(totalTime * 68) + Math.cos(totalTime * 43)) * 0.5 * shakeAmp;
+      const vy =
+        Math.cos(totalTime * 47) * vibeAmp +
+        (Math.cos(totalTime * 59) + Math.sin(totalTime * 37)) * 0.5 * shakeAmp;
 
-      // Dramatic bank-roll follow + exhilarating dynamic FOV surge
+      // Bank follow + supersonic dynamic FOV (66° -> ~82.5°)
       const targetRoll = bank * CAMERA.BANK_FOLLOW * (1 - titleCameraBlend * 0.45);
-      camRoll += (targetRoll - camRoll) * (1 - Math.exp(-7.2 * dt));
+      camRoll += (targetRoll - camRoll) * (1 - Math.exp(-7.5 * dt));
 
       const targetFov =
         camBaseFov +
-        (state === 'playing' ? speedRatio * CAMERA.SPEED_FOV_ADD : 0) +
-        bankAbs * CAMERA.TURN_FOV_ADD * (1 - titleCameraBlend * 0.5) +
-        titleCameraBlend * 2.2;
+        (state === 'playing' ? speedRatio * (CAMERA.SPEED_FOV_ADD ?? 12) : 0) +
+        bankAbs * (CAMERA.TURN_FOV_ADD ?? 4.5) * (1 - titleCameraBlend * 0.5) +
+        titleCameraBlend * 1.6;
       camFov += (targetFov - camFov) * (1 - Math.exp(-5.0 * dt));
 
       camera.position.set(camPosX + vx, camPosY + vy, camPosZ);
 
-      // Look ahead straight into the upcoming bend so curves read effortlessly at 300 m/s!
-      const lookLat = latOffset * 0.42;
+      // Frame jet cleanly below center crosshair with sweeping horizon vista of ships & islands!
+      const lookLat = latOffset * 0.48;
       lookTarget.set(
-        sampleLook.x + sampleLook.rx * lookLat + vx * 0.4,
-        CAMERA.LOOK_Y + titleCameraBlend * 0.8 + vy * 0.4,
+        sampleLook.x + sampleLook.rx * lookLat + vx * 0.35,
+        (CAMERA.LOOK_Y ?? 14.0) + titleCameraBlend * 2.5 + vy * 0.35,
         sampleLook.z + sampleLook.rz * lookLat
       );
       camera.lookAt(lookTarget);
@@ -766,31 +998,38 @@ async function boot() {
       }
     }
 
+    if (damagePulse > 0) {
+      damagePulse = Math.max(0, damagePulse - dt * 2.6);
+    }
+
     if (state === 'title') {
       timeScale = 1.0;
       const demoSpeed = WORLD.BASE_SPEED * 0.78;
+      currentSpeed = demoSpeed;
       trackS += demoSpeed * dt;
       track.sample(trackS, sampleJet);
-      track.sample(trackS + 140, sampleAhead);
+      track.sample(trackS + 320, sampleAhead);
 
-      // Smooth autopilot carving gracefully into upcoming bends
-      const targetLat = -Math.max(-14, Math.min(14, sampleAhead.curvature * 3200));
+      // Smooth autopilot cruising across the open tropical archipelago showcasing ships & fighters
+      const targetLat = -Math.max(-42, Math.min(42, sampleAhead.curvature * 24000));
       jet.update(dt, sampleJet.curvature, demoSpeed, false, true, totalTime, targetLat);
       jet.applyTrackPose(sampleJet, totalTime);
       jet.getWorldPosition(jetWorldPos);
 
       const bankAbs = Math.min(1, Math.abs(jet.getBank()) / JET.MAX_BANK);
       environment.update(dt, trackS, jetWorldPos, jet.getLateralOffset(), demoSpeed, totalTime);
-      effects.updateFlightEffects(dt, jetWorldPos, sampleJet, 0.55, bankAbs, 0, 1, false);
+      combat.update(dt, trackS, jet, camera, totalTime, false);
+      processCombatEvents();
+      effects.updateFlightEffects(dt, jetWorldPos, sampleJet, 0.6, bankAbs, 0, 1, false);
       syncBiomeAt(trackS, false);
-      audio.update(dt, bankAbs * 0.45, 0.52, 0, 1.0);
+      audio.update(dt, bankAbs * 0.4, 0.56, 0, 1.0);
     } else if (state === 'playing') {
       timeScale = 1.0;
       playElapsed += dt;
       currentSpeed = computeSpeedAt(trackS);
       speedRatio = Math.max(
         0,
-        Math.min(1, (currentSpeed - WORLD.BASE_SPEED) / (WORLD.MAX_SPEED - WORLD.BASE_SPEED))
+        Math.min(1, (currentSpeed - WORLD.BASE_SPEED) / Math.max(1, WORLD.MAX_SPEED - WORLD.BASE_SPEED))
       );
 
       trackS += currentSpeed * dt;
@@ -807,6 +1046,9 @@ async function boot() {
       wallProximity = environment.getWallProximity(trackS, latOffset, JET.COLLISION_HALF_SPAN);
       wallSide = latOffset >= 0 ? 1 : -1;
 
+      combat.update(dt, trackS, jet, camera, totalTime, true);
+      processCombatEvents();
+
       effects.updateFlightEffects(
         dt,
         jetWorldPos,
@@ -819,15 +1061,17 @@ async function boot() {
       );
 
       syncBiomeAt(trackS, true);
-      updateTelemetryUI(trackS, currentSpeed);
+      updateTelemetryUI(trackS, currentSpeed, combat.getKills(), combat.getHp(), combat.getMaxHp());
       updateEdgeOverlays(speedRatio, wallProximity, wallSide);
       audio.update(dt, bankAbs, speedRatio, wallProximity, 1.0);
 
-      // Pure curving canyon wall collision (zero random mid-corridor obstacles!)
-      if (playElapsed > 0.55) {
+      // Game-over on zero HP (flak) OR colliding into an island cliff edge
+      if (combat.getHp && combat.getHp() <= 0) {
+        triggerGameOver(null, 'hp');
+      } else if (playElapsed > 0.65) {
         const hit = environment.checkCollision(trackS, latOffset, JET.COLLISION_HALF_SPAN);
         if (hit) {
-          triggerGameOver(hit);
+          triggerGameOver(hit, 'wall');
         }
       }
     } else if (state === 'gameover') {
@@ -835,7 +1079,6 @@ async function boot() {
         hitstopTimer = Math.max(0, hitstopTimer - dt);
       } else {
         crashRealElapsed += dt;
-        // Hollywood slow-motion ramp: 0.26x for 0.65s, then easing gently up to 0.55x
         if (crashRealElapsed < 0.65) {
           timeScale = 0.26;
         } else {
@@ -856,6 +1099,9 @@ async function boot() {
     }
 
     updateCamera(dt);
+    // Project enemy lock brackets & health bars after camera matrices are fresh for this frame!
+    camera.updateMatrixWorld();
+    updateCombatHudOverlay();
     renderFrame();
   }
 
@@ -865,9 +1111,13 @@ async function boot() {
   jet.applyTrackPose(sampleJet, 0);
   jet.getWorldPosition(jetWorldPos);
   environment.update(0, 0, jetWorldPos, 0, WORLD.BASE_SPEED * 0.78, 0);
-  syncBiomeAt(0, false);
   snapCameraToTrack(0, true);
   updateCamera(0.016);
+  camera.updateMatrixWorld();
+  combat.update(0.016, 0, jet, camera, 0, false);
+  processCombatEvents();
+  syncBiomeAt(0, false);
+  updateCombatHudOverlay();
   renderFrame();
   audio.setState('title');
 
@@ -878,6 +1128,10 @@ async function boot() {
     getBackend: () => backendName,
     getState: () => state,
     getDistance: () => trackS,
+    getSpeed: () => currentSpeed,
+    getHp: () => (combat.getHp ? combat.getHp() : 100),
+    getKills: () => (combat.getKills ? combat.getKills() : 0),
+    getCombatState: () => lastHudSnapshot,
     getCurrentBiome: () => environment.getCurrentBiome(trackS),
     startGame: (isRestart = false) => startGame(isRestart),
     setDistance: (s) => {
@@ -891,23 +1145,31 @@ async function boot() {
       hideBiomeToast();
       syncBiomeAt(trackS, false);
       snapCameraToTrack(trackS, state === 'title');
-      updateTelemetryUI(trackS, currentSpeed);
+      updateCamera(0.016);
+      camera.updateMatrixWorld();
+      combat.update(0.016, trackS, jet, camera, totalTime, state === 'playing');
+      processCombatEvents();
+      updateCombatHudOverlay();
+      updateTelemetryUI(trackS, currentSpeed, combat.getKills(), combat.getHp(), combat.getMaxHp());
     },
     triggerCrash: () => {
       if (state !== 'gameover') {
         const side = jet.getLateralOffset() >= 0 ? 1 : -1;
         track.sample(trackS, sampleJet);
         jet.getWorldPosition(jetWorldPos);
-        triggerGameOver({
-          side,
-          x: jetWorldPos.x,
-          y: jetWorldPos.y,
-          z: jetWorldPos.z,
-          nx: -sampleJet.rx * side,
-          ny: 0.14,
-          nz: -sampleJet.rz * side,
-          kind: 'wall'
-        });
+        triggerGameOver(
+          {
+            side,
+            x: jetWorldPos.x,
+            y: jetWorldPos.y,
+            z: jetWorldPos.z,
+            nx: -sampleJet.rx * side,
+            ny: 0.14,
+            nz: -sampleJet.rz * side,
+            kind: 'wall'
+          },
+          'wall'
+        );
       }
     }
   };
@@ -917,6 +1179,7 @@ async function boot() {
     if (flashTimeoutId) window.clearTimeout(flashTimeoutId);
     clearAllInputs();
     effects.dispose();
+    combat.dispose();
     jet.dispose();
     environment.dispose();
     disposeTextures(textures);
@@ -926,5 +1189,5 @@ async function boot() {
 }
 
 boot().catch((err) => {
-  console.error('[AERO COAST v2] Fatal initialization error:', err);
+  console.error('[AERO COAST v3] Fatal initialization error:', err);
 });

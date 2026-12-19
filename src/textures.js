@@ -736,7 +736,7 @@ function buildWaterNormal(THREE) {
   const canvas = makeCanvas(size, size);
   const ctx = canvas.getContext('2d');
   const img = ctx.createImageData(size, size);
-  const strength = 3.1;
+  const strength = 3.85;
 
   for (let y = 0; y < size; y++) {
     const ym = (y - 1 + size) % size;
@@ -783,21 +783,32 @@ function buildFoamMap(THREE) {
     const v = y / size;
     for (let x = 0; x < size; x++) {
       const u = x / size;
-      const w1 = tileableWorley(u, v, 6, 6, 401);
-      const w2 = tileableWorley(u, v, 12, 12, 811);
-      const ridge1 = Math.max(0, 1.0 - (w1.f2 - w1.f1) * 3.8);
-      const ridge2 = Math.max(0, 1.0 - (w2.f2 - w2.f1) * 4.5);
-      const fbm = tileableFbm(u, v, 8, 8, 3, 293);
+      // Gentle domain warp breaks up any tiling or geometric polygon lines
+      const wu = (u + (tileableFbm(u, v, 4, 4, 2, 131) - 0.5) * 0.09 + 1) % 1;
+      const wv = (v + (tileableFbm(u, v, 4, 4, 2, 257) - 0.5) * 0.09 + 1) % 1;
 
-      const foam = Math.min(1, Math.max(0, ridge1 * 0.65 + ridge2 * 0.42 + (fbm - 0.42) * 0.58));
-      const val = clampByte(Math.pow(foam, 1.25) * 255);
-      const alpha = clampByte(Math.min(1, foam * 1.15) * 255);
+      // Elongated wind-swept wave crest wisps + fine organic sea-spray bubbles
+      const macro = tileableFbm(wu, wv, 3, 7, 3, 409);
+      const mid = tileableFbm(wu, wv, 6, 12, 3, 617);
+      const fine = tileableFbm(u, v, 16, 16, 2, 829);
+
+      // Soft undulating crest wisps (never giant Voronoi cracks)
+      const wispWave = Math.pow(Math.max(0, Math.sin((wv * 4.0 + macro * 1.6) * Math.PI * 2) * 0.5 + 0.5), 4.0);
+      const density = macro * 0.42 + mid * 0.34 + fine * 0.24 + wispWave * 0.26;
+
+      // Balanced high threshold so organic lacy streaks cover ~15-18% of the tile cleanly
+      const raw = (density - 0.65) / 0.21;
+      const clamped = raw < 0 ? 0 : raw > 1 ? 1 : raw;
+      const lacy = clamped * clamped * (3 - 2 * clamped);
+      // Soft feather into zero while keeping lacy crest cores crisp pure white
+      const mask = Math.min(1, Math.max(0, lacy * (0.62 + 0.52 * fine)));
+      const val = clampByte(mask * 255);
 
       const idx = (y * size + x) * 4;
       img.data[idx] = val;
       img.data[idx + 1] = val;
       img.data[idx + 2] = val;
-      img.data[idx + 3] = alpha;
+      img.data[idx + 3] = val;
     }
   }
 
@@ -805,7 +816,7 @@ function buildFoamMap(THREE) {
   return configureTexture(THREE, canvas, {
     srgb: true,
     repeat: true,
-    anisotropy: 2
+    anisotropy: 4
   });
 }
 
@@ -965,32 +976,33 @@ export function createEnvMap(renderer, THREE) {
   const canvas = makeCanvas(w, h);
   const ctx = canvas.getContext('2d');
 
-  // Rich coastal sky -> warm glowing horizon -> deep reflective ocean hemisphere
+  // Vivid royal-azure sky -> luminous sky blue -> aqua-cream horizon -> crystal sapphire ocean
   const skyGrad = ctx.createLinearGradient(0, 0, 0, h);
-  skyGrad.addColorStop(0.0, '#0f4c92');
-  skyGrad.addColorStop(0.24, '#3d8bd1');
-  skyGrad.addColorStop(0.46, '#d9efff');
-  skyGrad.addColorStop(0.50, '#fff0d4');
-  skyGrad.addColorStop(0.54, '#247da1');
-  skyGrad.addColorStop(0.72, '#0d4a73');
-  skyGrad.addColorStop(1.0, '#072238');
+  skyGrad.addColorStop(0.0, '#0c63d4');
+  skyGrad.addColorStop(0.24, '#3a9df0');
+  skyGrad.addColorStop(0.45, '#bce8fc');
+  skyGrad.addColorStop(0.50, '#eef9ff');
+  skyGrad.addColorStop(0.54, '#08c9d6');
+  skyGrad.addColorStop(0.68, '#0572b8');
+  skyGrad.addColorStop(1.0, '#024685');
   ctx.fillStyle = skyGrad;
   ctx.fillRect(0, 0, w, h);
 
-  // Soft sunlit cloud reflection bands for curved metallic canopy breakup
+  // Bright pure-white cumulus cloud banks for crisp curved canopy reflections
   const clouds = [
-    { x: 0.22, y: 0.34, rx: 0.12, ry: 0.045, a: 0.42 },
-    { x: 0.62, y: 0.28, rx: 0.15, ry: 0.04, a: 0.36 },
-    { x: 0.84, y: 0.38, rx: 0.11, ry: 0.035, a: 0.38 },
-    { x: 0.42, y: 0.39, rx: 0.1, ry: 0.03, a: 0.28 }
+    { x: 0.18, y: 0.34, rx: 0.14, ry: 0.06, a: 0.72 },
+    { x: 0.44, y: 0.36, rx: 0.12, ry: 0.045, a: 0.56 },
+    { x: 0.74, y: 0.31, rx: 0.16, ry: 0.06, a: 0.74 },
+    { x: 0.90, y: 0.38, rx: 0.10, ry: 0.04, a: 0.58 }
   ];
   for (const cl of clouds) {
     ctx.save();
     ctx.translate(cl.x * w, cl.y * h);
     ctx.scale(cl.rx * w, cl.ry * h);
-    const cg = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
-    cg.addColorStop(0, `rgba(255, 250, 240, ${cl.a})`);
-    cg.addColorStop(1, 'rgba(255, 250, 240, 0)');
+    const cg = ctx.createRadialGradient(0, -0.15, 0, 0, 0, 1);
+    cg.addColorStop(0, `rgba(255, 255, 255, ${cl.a})`);
+    cg.addColorStop(0.65, `rgba(232, 246, 255, ${cl.a * 0.65})`);
+    cg.addColorStop(1, 'rgba(130, 180, 232, 0)');
     ctx.fillStyle = cg;
     ctx.beginPath();
     ctx.arc(0, 0, 1, 0, Math.PI * 2);
@@ -998,23 +1010,23 @@ export function createEnvMap(renderer, THREE) {
     ctx.restore();
   }
 
-  // Crisp bright sun lobe for jewel-like cockpit canopy specular glints
-  const sunX = w * 0.64;
-  const sunY = h * 0.36;
-  const sunHalo = ctx.createRadialGradient(sunX, sunY, 2, sunX, sunY, w * 0.14);
+  // Bright top-right golden-white sun lobe for jewel-like cockpit canopy highlights
+  const sunX = w * 0.68;
+  const sunY = h * 0.28;
+  const sunHalo = ctx.createRadialGradient(sunX, sunY, 2, sunX, sunY, w * 0.16);
   sunHalo.addColorStop(0.0, 'rgba(255, 255, 245, 1.0)');
-  sunHalo.addColorStop(0.12, 'rgba(255, 240, 198, 0.9)');
-  sunHalo.addColorStop(0.36, 'rgba(255, 200, 130, 0.32)');
-  sunHalo.addColorStop(1.0, 'rgba(255, 190, 120, 0.0)');
+  sunHalo.addColorStop(0.14, 'rgba(255, 246, 210, 0.94)');
+  sunHalo.addColorStop(0.38, 'rgba(255, 224, 152, 0.38)');
+  sunHalo.addColorStop(1.0, 'rgba(255, 220, 148, 0.0)');
   ctx.fillStyle = sunHalo;
   ctx.fillRect(0, 0, w, h);
 
-  // Opposite cool cyan sky rim band so shadowed fuselage side pops crisply
+  // Opposite vivid aqua-cyan sky rim lobe
   const rimX = w * 0.18;
   const rimY = h * 0.44;
-  const rimGlow = ctx.createRadialGradient(rimX, rimY, 4, rimX, rimY, w * 0.18);
-  rimGlow.addColorStop(0.0, 'rgba(130, 232, 255, 0.55)');
-  rimGlow.addColorStop(1.0, 'rgba(130, 232, 255, 0.0)');
+  const rimGlow = ctx.createRadialGradient(rimX, rimY, 4, rimX, rimY, w * 0.2);
+  rimGlow.addColorStop(0.0, 'rgba(125, 236, 255, 0.65)');
+  rimGlow.addColorStop(1.0, 'rgba(125, 236, 255, 0.0)');
   ctx.fillStyle = rimGlow;
   ctx.fillRect(0, 0, w, h);
 
@@ -1293,13 +1305,495 @@ function buildGodRayMap(THREE) {
 }
 
 /**
- * Generates all procedural textures needed by AERO COAST v2.
+ * Tileable Voronoi angular facet helper returning nearest cell distances, ID hash, and delta vector.
+ */
+function tileableFacetCell(u, v, cellsX, cellsY, seed) {
+  const x = u * cellsX;
+  const y = v * cellsY;
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  let f1 = 1e9;
+  let f2 = 1e9;
+  let bestCx = 0;
+  let bestCy = 0;
+  let bestDx = 0;
+  let bestDy = 0;
+
+  for (let dy = -1; dy <= 1; dy++) {
+    for (let dx = -1; dx <= 1; dx++) {
+      const cx = ix + dx;
+      const cy = iy + dy;
+      // Slightly jittered grid yields crisp angular chiseled stone plates
+      const ox = 0.14 + hash2D(cx, cy, cellsX, cellsY, seed) * 0.72;
+      const oy = 0.14 + hash2D(cx, cy, cellsX, cellsY, seed + 173) * 0.72;
+      const px = cx + ox - x;
+      const py = cy + oy - y;
+      const d = Math.hypot(px, py);
+      if (d < f1) {
+        f2 = f1;
+        f1 = d;
+        bestCx = cx;
+        bestCy = cy;
+        bestDx = px;
+        bestDy = py;
+      } else if (d < f2) {
+        f2 = d;
+      }
+    }
+  }
+
+  return {
+    f1,
+    f2,
+    edge: f2 - f1,
+    idA: hash2D(bestCx, bestCy, cellsX, cellsY, seed + 311),
+    idB: hash2D(bestCx, bestCy, cellsX, cellsY, seed + 577),
+    idC: hash2D(bestCx, bestCy, cellsX, cellsY, seed + 881),
+    dx: bestDx,
+    dy: bestDy
+  };
+}
+
+/**
+ * Generates crisp chiseled warm-grey/tan angular rock facets (512x512 repeat)
+ * with painted-style sunlit planes, cool blue-violet shadow faces, and sharp ridges.
+ */
+function buildStylizedCliffTextures(THREE) {
+  const size = 512;
+
+  const colorCanvas = makeCanvas(size, size);
+  const cCtx = colorCanvas.getContext('2d');
+  const cImg = cCtx.createImageData(size, size);
+
+  const bumpCanvas = makeCanvas(size, size);
+  const bCtx = bumpCanvas.getContext('2d');
+  const bImg = bCtx.createImageData(size, size);
+
+  // Light coming from top-right to match sunDir [0.68, 0.56, -0.47]
+  const lx = 0.66;
+  const ly = -0.58;
+  const lz = 0.48;
+
+  for (let y = 0; y < size; y++) {
+    const v = y / size;
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+
+      // Very slight angular warp so facet edges stay crisp & hand-sculpted (never blurry stripes)
+      const wu = (u + (tileableFbm(u, v, 5, 5, 2, 137) - 0.5) * 0.022 + 1) % 1;
+      const wv = (v + (tileableFbm(u, v, 5, 5, 2, 269) - 0.5) * 0.022 + 1) % 1;
+
+      const cMajor = tileableFacetCell(wu, wv, 5, 5, 419);
+      const cMinor = tileableFacetCell(wu, wv, 11, 11, 907);
+
+      // Chiseled flat-shaded normal per facet plane
+      const majNx = (cMajor.idA - 0.5) * 1.45;
+      const majNy = (cMajor.idB - 0.5) * 1.35;
+      const majNz = 0.85;
+      const majLen = Math.hypot(majNx, majNy, majNz);
+
+      const minNx = (cMinor.idA - 0.5) * 0.85;
+      const minNy = (cMinor.idB - 0.5) * 0.85;
+      const minNz = 1.0;
+      const minLen = Math.hypot(minNx, minNy, minNz);
+
+      const nDotMaj = Math.max(0, Math.min(1, ((majNx / majLen) * lx + (majNy / majLen) * ly + (majNz / majLen) * lz) * 0.85 + 0.34));
+      const nDotMin = Math.max(0, Math.min(1, ((minNx / minLen) * lx + (minNy / minLen) * ly + (minNz / minLen) * lz) * 0.72 + 0.38));
+
+      // Blend big bold angular planes with secondary chipped rock faces
+      const facetLit = nDotMaj * 0.68 + nDotMin * 0.32;
+      // Subtle painted-style step bias for crisp stylized stone readability
+      const steppedLit = facetLit * 0.65 + smoothstep(facetLit) * 0.35;
+
+      // Subtle mineral & brushstroke variation
+      const brush = (tileableFbm(u, v, 14, 14, 2, 643) - 0.5) * 0.075;
+      const plateTilt = (cMajor.dx * lx + cMajor.dy * ly) * 0.14;
+
+      // Crisp crevice AO right in tightest joints + sharp sunlit ridge highlight
+      const majorSeam = Math.max(0, 1 - cMajor.edge / 0.055);
+      const minorSeam = Math.max(0, 1 - cMinor.edge / 0.048);
+      const isCrevice = Math.min(1, majorSeam * 0.72 + minorSeam * 0.28);
+      const ridgePop =
+        cMajor.edge < 0.11 && cMajor.edge > 0.025 && nDotMaj > 0.56
+          ? (1 - Math.abs(cMajor.edge - 0.062) / 0.045) * 0.18
+          : 0;
+
+      // Cool blue-violet shadow plane -> warm grey-tan mid -> sunlit sandy-ochre ridge
+      const tone = Math.max(0, Math.min(1, steppedLit + plateTilt + brush + ridgePop - isCrevice * 0.24));
+
+      // Interpolate between cool shadow stone (112, 118, 138) -> neutral stone (178, 166, 152) -> sunlit stone (236, 220, 194)
+      let r, g, b;
+      if (tone < 0.5) {
+        const t = tone * 2;
+        r = 112 + (178 - 112) * t;
+        g = 118 + (166 - 118) * t;
+        b = 138 + (152 - 138) * t;
+      } else {
+        const t = (tone - 0.5) * 2;
+        r = 178 + (236 - 178) * t;
+        g = 166 + (220 - 166) * t;
+        b = 152 + (194 - 152) * t;
+      }
+
+      // Slight warm-vs-cool per-facet rock diversity
+      const hueShift = (cMajor.idC - 0.5) * 14;
+      r = clampByte(r + hueShift * 0.8);
+      g = clampByte(g + hueShift * 0.25);
+      b = clampByte(b - hueShift * 0.5);
+
+      const idx = (y * size + x) * 4;
+      cImg.data[idx] = r;
+      cImg.data[idx + 1] = g;
+      cImg.data[idx + 2] = b;
+      cImg.data[idx + 3] = 255;
+
+      // Sharp faceted bump height plateaus + crisp angular bevel crevices
+      const bevelMaj = Math.min(1, cMajor.edge / 0.14);
+      const bevelMin = Math.min(1, cMinor.edge / 0.11);
+      const plateau = cMajor.idC * 0.58 + cMinor.idC * 0.42;
+      const bumpH =
+        48 +
+        plateau * 116 +
+        (bevelMaj * 0.65 + bevelMin * 0.35) * 68 +
+        plateTilt * 52 +
+        brush * 60;
+      const hb = clampByte(bumpH);
+      bImg.data[idx] = hb;
+      bImg.data[idx + 1] = hb;
+      bImg.data[idx + 2] = hb;
+      bImg.data[idx + 3] = 255;
+    }
+  }
+
+  cCtx.putImageData(cImg, 0, 0);
+  bCtx.putImageData(bImg, 0, 0);
+
+  return {
+    stylizedCliffMap: configureTexture(THREE, colorCanvas, { srgb: true, repeat: true, anisotropy: 4 }),
+    stylizedCliffBump: configureTexture(THREE, bumpCanvas, { srgb: false, repeat: true, anisotropy: 4 })
+  };
+}
+
+/**
+ * Generates a crisp feathered tropical palm frond leaf cutout texture (256x128 sRGB + alpha).
+ * Deep emerald inner stem fading to luminous golden-lime sunlit leaflet tips.
+ */
+function buildPalmFrondMap(THREE) {
+  const w = 256;
+  const h = 128;
+  const canvas = makeCanvas(w, h);
+  const ctx = canvas.getContext('2d');
+  const rand = mulberry32(31415);
+
+  ctx.clearRect(0, 0, w, h);
+
+  // Midrib curve along X (0 = stem base, w = tip)
+  const midY = (t) => h * 0.52 - Math.sin(t * Math.PI) * 5.5;
+
+  // Draw feathered leaflets in pairs radiating out and sweeping forward
+  const pairs = 24;
+  for (let i = 0; i < pairs; i++) {
+    const t = 0.05 + (i / (pairs - 1)) * 0.90;
+    const bx = t * (w - 8);
+    const by = midY(t);
+    // Natural arched frond envelope: fuller in the middle, tapered at base and tip
+    const env = Math.pow(Math.sin(t * Math.PI), 0.72);
+    const lenBase = (16 + 44 * env) * (0.9 + rand() * 0.2);
+
+    for (const side of [-1, 1]) {
+      const len = lenBase * (0.92 + rand() * 0.16);
+      const sweepX = bx + len * (0.52 + t * 0.42);
+      const tipY = by + side * len * (0.86 - t * 0.22);
+      const ctrlX = bx + len * 0.26;
+      const ctrlY = by + side * len * 0.58;
+      const width = (3.4 + 3.2 * env) * (1 - t * 0.25);
+
+      const leafGrad = ctx.createLinearGradient(bx, by, sweepX, tipY);
+      const litBoost = t * 0.55 + rand() * 0.2;
+      if (litBoost > 0.52) {
+        leafGrad.addColorStop(0.0, '#2e8f35');
+        leafGrad.addColorStop(0.55, '#59b02b');
+        leafGrad.addColorStop(1.0, '#8ad435');
+      } else {
+        leafGrad.addColorStop(0.0, '#20722c');
+        leafGrad.addColorStop(0.52, '#3a9b32');
+        leafGrad.addColorStop(1.0, '#72c22c');
+      }
+
+      ctx.fillStyle = leafGrad;
+      ctx.beginPath();
+      ctx.moveTo(bx - width * 0.35, by);
+      ctx.quadraticCurveTo(ctrlX - width * 0.45, ctrlY, sweepX, tipY);
+      ctx.quadraticCurveTo(ctrlX + width * 0.65, ctrlY - side * width * 0.3, bx + width * 0.75, by);
+      ctx.closePath();
+      ctx.fill();
+
+      // Subtle bright sunlit spine vein along each leaflet
+      ctx.strokeStyle = 'rgba(195, 240, 102, 0.38)';
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.moveTo(bx, by);
+      ctx.quadraticCurveTo(ctrlX, ctrlY, sweepX, tipY);
+      ctx.stroke();
+    }
+  }
+
+  // Central golden-olive rachis stem
+  const stemGrad = ctx.createLinearGradient(0, h / 2, w, h / 2);
+  stemGrad.addColorStop(0.0, '#4f7a29');
+  stemGrad.addColorStop(0.55, '#76ab30');
+  stemGrad.addColorStop(1.0, '#9cd63a');
+  ctx.strokeStyle = stemGrad;
+  ctx.lineWidth = 5.2;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(2, midY(0));
+  for (let s = 1; s <= 16; s++) {
+    const t = s / 16;
+    ctx.lineTo(t * (w - 4), midY(t));
+  }
+  ctx.stroke();
+
+  return configureTexture(THREE, canvas, {
+    srgb: true,
+    repeat: false,
+    anisotropy: 4
+  });
+}
+
+/**
+ * Generates crisp stylized arcade player jet skin (512x512 sRGB) matching the reference hero jet:
+ * off-white/pearl fuselage paneling, golden-yellow wing accent bands, crimson-red trim, clean rivets.
+ */
+function buildPlayerJetMap(THREE) {
+  const size = 512;
+  const rand = mulberry32(20263);
+  const canvas = makeCanvas(size, size);
+  const ctx = canvas.getContext('2d');
+
+  // Crisp off-white / pearl base
+  ctx.fillStyle = '#eef2f6';
+  ctx.fillRect(0, 0, size, size);
+
+  const grad = ctx.createLinearGradient(0, 0, 0, size);
+  grad.addColorStop(0.0, 'rgba(255, 255, 255, 0.32)');
+  grad.addColorStop(0.5, 'rgba(220, 230, 240, 0.0)');
+  grad.addColorStop(1.0, 'rgba(140, 158, 178, 0.16)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, size, size);
+
+  const xSplits = [0, 64, 128, 192, 256, 320, 384, 448, 512];
+  const ySplits = [0, 64, 124, 192, 256, 320, 388, 452, 512];
+
+  // Clean subtle stylized panel brightness shifts
+  for (let yi = 0; yi < ySplits.length - 1; yi++) {
+    for (let xi = 0; xi < xSplits.length - 1; xi++) {
+      const x = xSplits[xi];
+      const y = ySplits[yi];
+      const w = xSplits[xi + 1] - x;
+      const h = ySplits[yi + 1] - y;
+      const lum = clampByte(236 + (rand() - 0.5) * 14);
+      ctx.fillStyle = `rgb(${lum - 2}, ${lum}, ${lum + 3})`;
+      ctx.fillRect(x + 1, y + 1, w - 2, h - 2);
+    }
+  }
+
+  // Bold golden-yellow wing accent band (#f5bd1f)
+  ctx.fillStyle = '#c48b08';
+  ctx.fillRect(0, 122, size, 40);
+  ctx.fillStyle = '#f5bd1f';
+  ctx.fillRect(0, 125, size, 34);
+  // Subtle crisp sunlit sheen inside yellow band
+  ctx.fillStyle = 'rgba(255, 246, 178, 0.35)';
+  ctx.fillRect(0, 128, size, 7);
+
+  // Bright crimson-red accent trim band (#df2f2b)
+  ctx.fillStyle = '#9c1b18';
+  ctx.fillRect(0, 168, size, 28);
+  ctx.fillStyle = '#df2f2b';
+  ctx.fillRect(0, 171, size, 22);
+
+  // Thin crisp slate pinstripe framing livery
+  ctx.fillStyle = '#2d3a49';
+  ctx.fillRect(0, 200, size, 5);
+
+  // Secondary golden-yellow & crimson rear tip stripe
+  ctx.fillStyle = '#f5bd1f';
+  ctx.fillRect(0, 418, size, 16);
+  ctx.fillStyle = '#df2f2b';
+  ctx.fillRect(0, 438, size, 22);
+
+  // Subtle aft nozzle soot wash
+  const soot = ctx.createLinearGradient(0, size - 72, 0, size);
+  soot.addColorStop(0.0, 'rgba(34, 42, 52, 0.0)');
+  soot.addColorStop(1.0, 'rgba(28, 34, 44, 0.24)');
+  ctx.fillStyle = soot;
+  ctx.fillRect(0, size - 72, size, 72);
+
+  // Crisp stylized recessed panel seams
+  ctx.strokeStyle = 'rgba(42, 56, 72, 0.55)';
+  ctx.lineWidth = 1.6;
+  for (const x of xSplits) {
+    ctx.beginPath();
+    ctx.moveTo(x, 0);
+    ctx.lineTo(x, size);
+    ctx.stroke();
+  }
+  for (const y of ySplits) {
+    ctx.beginPath();
+    ctx.moveTo(0, y);
+    ctx.lineTo(size, y);
+    ctx.stroke();
+  }
+
+  // Stylized clean rivets flanking seams
+  ctx.fillStyle = 'rgba(46, 58, 74, 0.42)';
+  for (let i = 1; i < xSplits.length - 1; i++) {
+    const x = xSplits[i];
+    for (let y = 14; y < size - 14; y += 22) {
+      ctx.fillRect(x - 5, y, 2, 2);
+      ctx.fillRect(x + 3, y, 2, 2);
+    }
+  }
+  for (let i = 1; i < ySplits.length - 1; i++) {
+    const y = ySplits[i];
+    for (let x = 14; x < size - 14; x += 22) {
+      ctx.fillRect(x, y - 5, 2, 2);
+      ctx.fillRect(x, y + 3, 2, 2);
+    }
+  }
+
+  // Maintenance hatches
+  const hatches = [
+    [76, 270, 38, 30],
+    [336, 270, 40, 30],
+    [206, 338, 36, 24]
+  ];
+  ctx.strokeStyle = 'rgba(38, 50, 66, 0.6)';
+  ctx.lineWidth = 1.4;
+  for (const [hx, hy, hw, hh] of hatches) {
+    ctx.strokeRect(hx, hy, hw, hh);
+    ctx.fillStyle = '#df2f2b';
+    ctx.fillRect(hx + 5, hy + 5, 8, 3);
+  }
+
+  return configureTexture(THREE, canvas, {
+    srgb: true,
+    repeat: false,
+    anisotropy: 8
+  });
+}
+
+/**
+ * Generates clean stylized naval battleship steel hull texture (256x256 repeat sRGB)
+ * with riveted plates, portholes, deck lines, and bold crimson diagonal bow stripe.
+ */
+function buildWarshipHullMap(THREE) {
+  const size = 256;
+  const rand = mulberry32(8842);
+  const canvas = makeCanvas(size, size);
+  const ctx = canvas.getContext('2d');
+
+  // Clean battleship steel grey base (#6e7f8e)
+  ctx.fillStyle = '#6e7f8e';
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle vertical hull lighting gradient (lighter upper freeboard, deeper lower waterline)
+  const hullGrad = ctx.createLinearGradient(0, 0, 0, size);
+  hullGrad.addColorStop(0.0, '#8596a6');
+  hullGrad.addColorStop(0.65, '#6e7f8e');
+  hullGrad.addColorStop(0.76, '#485664');
+  hullGrad.addColorStop(1.0, '#36434f');
+  ctx.fillStyle = hullGrad;
+  ctx.fillRect(0, 0, size, size);
+
+  // Subtle riveted steel armor plates
+  const pw = 64;
+  const ph = 42;
+  for (let row = 0; row < 6; row++) {
+    const y = row * ph;
+    for (let col = 0; col < 4; col++) {
+      const x = col * pw;
+      const shade = (rand() - 0.5) * 14;
+      ctx.fillStyle = shade > 0 ? `rgba(255,255,255,${shade / 255})` : `rgba(20,30,42,${-shade / 255})`;
+      ctx.fillRect(x + 1, y + 1, pw - 2, ph - 2);
+      ctx.strokeStyle = 'rgba(34, 46, 58, 0.36)';
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(x, y, pw, ph);
+    }
+  }
+
+  // Crisp upper deck & gunwale trim stripe
+  ctx.fillStyle = '#eef3f7';
+  ctx.fillRect(0, 14, size, 4);
+  ctx.fillStyle = '#2c3947';
+  ctx.fillRect(0, 18, size, 3);
+
+  // Bold crimson-red diagonal bow stripe (#df2f2b)
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(46, 0);
+  ctx.lineTo(88, 0);
+  ctx.lineTo(156, size);
+  ctx.lineTo(114, size);
+  ctx.closePath();
+  ctx.fillStyle = '#df2f2b';
+  ctx.fill();
+  ctx.strokeStyle = '#9c1b18';
+  ctx.lineWidth = 3;
+  ctx.stroke();
+
+  // Secondary thinner crimson accent slash
+  ctx.beginPath();
+  ctx.moveTo(100, 0);
+  ctx.lineTo(116, 0);
+  ctx.lineTo(184, size);
+  ctx.lineTo(168, size);
+  ctx.closePath();
+  ctx.fillStyle = '#df2f2b';
+  ctx.fill();
+  ctx.restore();
+
+  // Clean recessed circular naval portholes
+  for (let x = 22; x < size; x += 44) {
+    for (const py of [58, 108]) {
+      ctx.fillStyle = '#25313d';
+      ctx.beginPath();
+      ctx.arc(x, py, 5.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(220, 232, 242, 0.45)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+      ctx.fillStyle = 'rgba(130, 175, 210, 0.25)';
+      ctx.beginPath();
+      ctx.arc(x - 1.4, py - 1.4, 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Waterline anti-fouling red-grey boot stripe
+  ctx.fillStyle = '#4e3538';
+  ctx.fillRect(0, 198, size, 12);
+
+  return configureTexture(THREE, canvas, {
+    srgb: true,
+    repeat: true,
+    anisotropy: 4
+  });
+}
+
+/**
+ * Generates all procedural textures needed by AERO COAST v3.
  */
 export function createTextures(THREE) {
   const aircraft = buildAircraftTextures(THREE);
   const wall = buildWallTextures(THREE);
   const bridge = buildBridgeTextures(THREE);
   const city = buildCityWindowTextures(THREE);
+  const stylizedCliff = buildStylizedCliffTextures(THREE);
+  const palmFrondMap = buildPalmFrondMap(THREE);
+  const playerJetMap = buildPlayerJetMap(THREE);
+  const warshipHullMap = buildWarshipHullMap(THREE);
   const waterNormal = buildWaterNormal(THREE);
   const foamMap = buildFoamMap(THREE);
   const waterfallMap = buildWaterfallMap(THREE);
@@ -1319,6 +1813,12 @@ export function createTextures(THREE) {
     aircraftMap: aircraft.aircraftMap,
     aircraftBump: aircraft.aircraftBump,
     aircraftRoughness: aircraft.aircraftRoughness,
+
+    stylizedCliffMap: stylizedCliff.stylizedCliffMap,
+    stylizedCliffBump: stylizedCliff.stylizedCliffBump,
+    palmFrondMap,
+    playerJetMap,
+    warshipHullMap,
 
     wallMap: wall.wallMap,
     wallBump: wall.wallBump,
@@ -1372,6 +1872,11 @@ export function disposeTextures(textures) {
     'aircraftMap',
     'aircraftBump',
     'aircraftRoughness',
+    'stylizedCliffMap',
+    'stylizedCliffBump',
+    'palmFrondMap',
+    'playerJetMap',
+    'warshipHullMap',
     'wallMap',
     'wallBump',
     'wallRoughness',
