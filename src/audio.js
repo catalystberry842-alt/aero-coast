@@ -1,19 +1,22 @@
 /**
  * Procedural zero-asset Web Audio API engine for AERO COAST.
  *
+ * Tuned exclusively for pure, thrilling 900 m/s scenic supersonic jet flight
+ * (cinematic engine, slipstream, Doppler cliffs, and coastal atmosphere).
+ *
  * All sound is synthesized in real time with zero per-frame allocations:
- *  - Supersonic afterburner engine (deep sub-rumble, resonant sawtooth turbine
- *    core, twin-detuned triangle body, shock-diamond roar, aggressive exhaust
- *    hiss, and twin-spool climbing compressor scream tuned for 900 m/s)
- *  - Coastal wind bed + bank-linked wing-buffet rush
- *  - Dual resonant canyon wall-proximity reflection whoosh
+ *  - Warm supersonic engine: deep sub-rumble, smooth resonant sawtooth turbine
+ *    core, triangle harmonic body, saturated pink-noise exhaust roar + upper
+ *    jet wash, shock-diamond pulse modulation, and restrained silky
+ *    high-altitude twin-spool air-whine (zero ear-fatiguing shrillness)
+ *  - Coastal slipstream bed + dual-layer aerodynamic bank carving rush
+ *    (low-mid G-load buffet + crisp canopy wing-rush rising naturally on banks)
+ *  - Canyon-wall skim Doppler whoosh (velocity-shifted dual resonant cliff
+ *    reflections + rock-rib flutter + optional subtle stereo spread)
  *  - Slow-motion audio drop (smooth bed lowpass sweep, pitch drop, and ducking)
- *  - Uplifting harmonic portal/biome-shift whoosh (~1.15s)
- *  - Combat SFX: rate-limited radar lock-on chirp, supersonic missile launch
- *    whoosh/sizzle, naval ship vs. fighter explosions, and flak damage hit + beep
- *  - Massive cinematic supersonic collision: sub-bass shockwave boom,
- *    slow-mo resonant drop, crackling metallic fuselage tear, staggered
- *    shatter & ringing debris pings, and wide ocean splash spray (~1.55s)
+ *  - Uplifting atmospheric chord swell on biome transitions (~2.1s Dmaj9/Lydian)
+ *  - Punchy slow-mo crash boom, metallic fuselage crunch, staggered debris
+ *    crackles/pings, and wide stereo ocean splash surge (~1.9s)
  *  - Tight master dynamics compressor + safety peak limiter (phone & desktop safe)
  */
 
@@ -21,11 +24,7 @@ const VALID_MODES = new Set(['title', 'playing', 'gameover']);
 const MIN_EXP_GAIN = 0.0001;
 const MASTER_TARGET_GAIN = 0.88;
 const BED_OPEN_FREQ = 18000;
-const BED_SLOWMO_FREQ = 210;
-const LOCK_TONE_COOLDOWN = 0.18;
-const MISSILE_COOLDOWN = 0.065;
-const EXPLOSION_COOLDOWN = 0.04;
-const HIT_DAMAGE_COOLDOWN = 0.12;
+const BED_SLOWMO_FREQ = 205;
 
 function clamp(value, min, max) {
   if (!Number.isFinite(value)) return min;
@@ -123,10 +122,10 @@ function createWhiteNoiseBuffer(ctx, durationSeconds, channels) {
 }
 
 /**
- * Builds a gentle tanh soft-clipping curve for warm afterburner roar and
+ * Builds a gentle tanh soft-clipping curve for warm exhaust roar and
  * impact crunch without harsh digital edge distortion.
  */
-function createSoftClipCurve(drive = 2.4, samples = 1024) {
+function createSoftClipCurve(drive = 1.6, samples = 1024) {
   const curve = new Float32Array(samples);
   const norm = Math.tanh(drive);
   for (let i = 0; i < samples; i++) {
@@ -137,7 +136,7 @@ function createSoftClipCurve(drive = 2.4, samples = 1024) {
 }
 
 function safeStop(node) {
-  if (!node) return;
+  if (!node || typeof node.stop !== 'function') return;
   try {
     node.stop();
   } catch {
@@ -146,7 +145,7 @@ function safeStop(node) {
 }
 
 function safeDisconnect(node) {
-  if (!node) return;
+  if (!node || typeof node.disconnect !== 'function') return;
   try {
     node.disconnect();
   } catch {
@@ -157,6 +156,54 @@ function safeDisconnect(node) {
 function setParamTarget(param, value, time, timeConstant) {
   if (param && typeof param.setTargetAtTime === 'function') {
     param.setTargetAtTime(value, time, timeConstant);
+  }
+}
+
+function setParamValue(param, value, time) {
+  if (!param) return;
+  if (typeof param.setValueAtTime === 'function') {
+    param.setValueAtTime(value, time);
+  } else {
+    param.value = value;
+  }
+}
+
+function rampParamLinear(param, value, endTime) {
+  if (param && typeof param.linearRampToValueAtTime === 'function') {
+    param.linearRampToValueAtTime(value, endTime);
+  }
+}
+
+function rampParamExp(param, value, endTime) {
+  if (param && typeof param.exponentialRampToValueAtTime === 'function') {
+    param.exponentialRampToValueAtTime(Math.max(MIN_EXP_GAIN, value), endTime);
+  }
+}
+
+function cancelParam(param, time) {
+  if (param && typeof param.cancelScheduledValues === 'function') {
+    param.cancelScheduledValues(time);
+  }
+}
+
+function maybeCreateStereoPanner(ctx) {
+  if (!ctx || typeof ctx.createStereoPanner !== 'function') return null;
+  try {
+    return ctx.createStereoPanner();
+  } catch {
+    return null;
+  }
+}
+
+function maybeCreateWaveShaper(ctx, curve) {
+  if (!ctx || typeof ctx.createWaveShaper !== 'function') return null;
+  try {
+    const shaper = ctx.createWaveShaper();
+    shaper.curve = curve;
+    shaper.oversample = 'none';
+    return shaper;
+  } catch {
+    return null;
   }
 }
 
@@ -172,14 +219,10 @@ export function createAudio() {
   let smoothBank = 0;
   let smoothSpeed = 0.5;
   let smoothWall = 0;
+  let prevSmoothWall = 0;
+  let smoothWallVel = 0;
   let smoothTimeScale = 1;
   let engineSwellTime = 0;
-
-  // Combat SFX rate-limiting timestamps (seconds on ctx.currentTime)
-  let lastLockToneTime = -Infinity;
-  let lastMissileTime = -Infinity;
-  let lastEnemyExplosionTime = -Infinity;
-  let lastHitDamageTime = -Infinity;
 
   // Reusable noise buffers & distortion curves
   let pinkStereoBuffer = null;
@@ -202,7 +245,7 @@ export function createAudio() {
   let slowMoDuckGain = null;
   let sfxGain = null;
 
-  // Persistent engine nodes (Supersonic Afterburner)
+  // Persistent engine nodes (Warm Supersonic Jet)
   let oscSub = null;
   let subFilter = null;
   let subGain = null;
@@ -221,29 +264,37 @@ export function createAudio() {
   let jetRoarFilter = null;
   let jetRoarShaper = null;
   let jetRoarGain = null;
-  let jetHissFilter = null;
-  let jetHissGain = null;
+  let jetWashFilter = null;
+  let jetWashGain = null;
   let flutterLfo = null;
   let flutterGain = null;
   let burnLfo = null;
   let burnLfoGain = null;
 
-  // Persistent wind & canyon wall-reflection nodes
+  // Persistent coastal slipstream & canyon Doppler wall-reflection nodes
   let windSrc = null;
   let windHighpass = null;
   let windFilter = null;
   let windBedGain = null;
+  let bankBuffetFilter = null;
+  let bankBuffetGain = null;
   let bankRushFilter = null;
   let bankRushGain = null;
   let canyonFilterA = null;
   let canyonGainA = null;
+  let canyonPannerA = null;
   let canyonFilterB = null;
   let canyonGainB = null;
+  let canyonPannerB = null;
   let windLfo = null;
   let windLfoGain = null;
 
-  // Track active one-shot sources and their helper nodes so dispose() disconnects everything immediately
+  // Track active one-shot sources and helper nodes so dispose() disconnects everything immediately
   const activeOneShots = new Map();
+
+  function clampFreq(freq, min = 20) {
+    return clamp(freq, min, maxSafeFreq);
+  }
 
   function trackOneShot(source, cleanupNodes) {
     activeOneShots.set(source, cleanupNodes || null);
@@ -263,14 +314,20 @@ export function createAudio() {
     if (!ctx || !masterGain) return;
     const now = ctx.currentTime;
     const target = muted ? 0 : MASTER_TARGET_GAIN;
-    masterGain.gain.cancelScheduledValues(now);
+    cancelParam(masterGain.gain, now);
     setParamTarget(masterGain.gain, target, now, timeConstant);
+  }
+
+  function resetWallTracking() {
+    smoothWall = 0;
+    prevSmoothWall = 0;
+    smoothWallVel = 0;
   }
 
   function resetSlowMoBed(now) {
     smoothTimeScale = 1;
     if (bedLowpass) {
-      setParamTarget(bedLowpass.frequency, Math.min(BED_OPEN_FREQ, maxSafeFreq), now, 0.14);
+      setParamTarget(bedLowpass.frequency, clampFreq(BED_OPEN_FREQ), now, 0.14);
       setParamTarget(bedLowpass.Q, 0.707, now, 0.14);
     }
     if (slowMoDuckGain) {
@@ -294,72 +351,75 @@ export function createAudio() {
     let windTau = 0.35;
 
     if (mode === 'title') {
-      targetEngine = 0.16;
-      targetWind = 0.22;
+      targetEngine = 0.18;
+      targetWind = 0.25;
       engineTau = 0.36;
-      windTau = 0.42;
-      smoothWall = 0;
+      windTau = 0.44;
+      resetWallTracking();
       resetSlowMoBed(now);
     } else if (mode === 'playing') {
-      targetEngine = 0.68;
-      targetWind = 0.50;
+      targetEngine = 0.66;
+      targetWind = 0.54;
       engineTau = 0.18;
       windTau = 0.22;
       resetSlowMoBed(now);
     } else if (mode === 'gameover') {
       targetEngine = 0.0;
-      targetWind = 0.20;
-      engineTau = 0.24;
+      targetWind = 0.22;
+      engineTau = 0.22;
       windTau = 0.55;
     }
 
     if (immediate) {
-      engineGain.gain.cancelScheduledValues(now);
-      engineGain.gain.setValueAtTime(targetEngine, now);
-      windGain.gain.cancelScheduledValues(now);
-      windGain.gain.setValueAtTime(targetWind, now);
+      cancelParam(engineGain.gain, now);
+      setParamValue(engineGain.gain, targetEngine, now);
+      cancelParam(windGain.gain, now);
+      setParamValue(windGain.gain, targetWind, now);
     } else {
-      engineGain.gain.cancelScheduledValues(now);
+      cancelParam(engineGain.gain, now);
       setParamTarget(engineGain.gain, targetEngine, now, engineTau);
-      windGain.gain.cancelScheduledValues(now);
+      cancelParam(windGain.gain, now);
       setParamTarget(windGain.gain, targetWind, now, windTau);
     }
 
-    // Base tone shaping for each mode
+    // Mode baseline timbre shaping
     if (mode === 'gameover') {
       setParamTarget(oscSub.frequency, 28, now, 0.28);
-      setParamTarget(oscCore.frequency, 34, now, 0.26);
-      setParamTarget(oscBody.frequency, 68, now, 0.26);
-      setParamTarget(oscWhine.frequency, 210, now, 0.24);
-      setParamTarget(oscWhineHigh.frequency, 315, now, 0.24);
-      setParamTarget(whineHighGain.gain, 0.0, now, 0.2);
-      setParamTarget(whineFilter.frequency, 900, now, 0.22);
-      setParamTarget(coreFilter.frequency, 130, now, 0.22);
-      setParamTarget(jetRoarGain.gain, 0.06, now, 0.22);
-      setParamTarget(jetHissGain.gain, 0.03, now, 0.22);
-      setParamTarget(windFilter.frequency, 340, now, 0.45);
-      setParamTarget(bankRushGain.gain, 0, now, 0.14);
-      setParamTarget(canyonGainA.gain, 0, now, 0.14);
-      setParamTarget(canyonGainB.gain, 0, now, 0.14);
+      setParamTarget(oscCore.frequency, 33, now, 0.26);
+      setParamTarget(oscBody.frequency, 66, now, 0.26);
+      setParamTarget(oscWhine.frequency, 185, now, 0.24);
+      setParamTarget(oscWhineHigh.frequency, 277, now, 0.24);
+      setParamTarget(whineGain.gain, 0.0, now, 0.18);
+      setParamTarget(whineHighGain.gain, 0.0, now, 0.18);
+      setParamTarget(whineFilter.frequency, clampFreq(760), now, 0.22);
+      setParamTarget(coreFilter.frequency, clampFreq(120), now, 0.22);
+      setParamTarget(jetRoarGain.gain, 0.05, now, 0.22);
+      setParamTarget(jetWashGain.gain, 0.02, now, 0.22);
+      setParamTarget(windFilter.frequency, clampFreq(320), now, 0.45);
+      setParamTarget(bankBuffetGain.gain, 0.0, now, 0.14);
+      setParamTarget(bankRushGain.gain, 0.0, now, 0.14);
+      setParamTarget(canyonGainA.gain, 0.0, now, 0.14);
+      setParamTarget(canyonGainB.gain, 0.0, now, 0.14);
       setParamTarget(burnLfoGain.gain, 4, now, 0.2);
     } else if (mode === 'title') {
-      setParamTarget(oscSub.frequency, 36, now, 0.3);
-      setParamTarget(oscCore.frequency, 48, now, 0.3);
-      setParamTarget(oscBody.frequency, 96, now, 0.3);
-      setParamTarget(oscWhine.frequency, 340, now, 0.3);
-      setParamTarget(oscWhineHigh.frequency, 510, now, 0.3);
-      setParamTarget(whineGain.gain, 0.008, now, 0.3);
-      setParamTarget(whineHighGain.gain, 0.003, now, 0.3);
-      setParamTarget(whineFilter.frequency, 1500, now, 0.3);
-      setParamTarget(coreFilter.frequency, 180, now, 0.3);
-      setParamTarget(subGain.gain, 0.12, now, 0.3);
-      setParamTarget(jetRoarGain.gain, 0.13, now, 0.3);
-      setParamTarget(jetHissGain.gain, 0.05, now, 0.3);
-      setParamTarget(windFilter.frequency, 420, now, 0.35);
-      setParamTarget(bankRushGain.gain, 0.02, now, 0.25);
-      setParamTarget(canyonGainA.gain, 0, now, 0.2);
-      setParamTarget(canyonGainB.gain, 0, now, 0.2);
-      setParamTarget(burnLfoGain.gain, 6, now, 0.25);
+      setParamTarget(oscSub.frequency, 35, now, 0.3);
+      setParamTarget(oscCore.frequency, 46, now, 0.3);
+      setParamTarget(oscBody.frequency, 92, now, 0.3);
+      setParamTarget(oscWhine.frequency, 260, now, 0.3);
+      setParamTarget(oscWhineHigh.frequency, 390, now, 0.3);
+      setParamTarget(whineGain.gain, 0.004, now, 0.3);
+      setParamTarget(whineHighGain.gain, 0.0015, now, 0.3);
+      setParamTarget(whineFilter.frequency, clampFreq(980), now, 0.3);
+      setParamTarget(coreFilter.frequency, clampFreq(168), now, 0.3);
+      setParamTarget(subGain.gain, 0.15, now, 0.3);
+      setParamTarget(jetRoarGain.gain, 0.15, now, 0.3);
+      setParamTarget(jetWashGain.gain, 0.045, now, 0.3);
+      setParamTarget(windFilter.frequency, clampFreq(390), now, 0.35);
+      setParamTarget(bankBuffetGain.gain, 0.0, now, 0.22);
+      setParamTarget(bankRushGain.gain, 0.014, now, 0.25);
+      setParamTarget(canyonGainA.gain, 0.0, now, 0.2);
+      setParamTarget(canyonGainB.gain, 0.0, now, 0.2);
+      setParamTarget(burnLfoGain.gain, 5, now, 0.25);
     }
   }
 
@@ -376,33 +436,39 @@ export function createAudio() {
     busHighpass.frequency.value = 28;
     busHighpass.Q.value = 0.707;
 
-    compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -15;
-    compressor.knee.value = 16;
-    compressor.ratio.value = 4.5;
-    compressor.attack.value = 0.006;
-    compressor.release.value = 0.16;
+    if (typeof ctx.createDynamicsCompressor === 'function') {
+      compressor = ctx.createDynamicsCompressor();
+      compressor.threshold.value = -14;
+      compressor.knee.value = 18;
+      compressor.ratio.value = 4.0;
+      compressor.attack.value = 0.007;
+      compressor.release.value = 0.17;
 
-    limiter = ctx.createDynamicsCompressor();
-    limiter.threshold.value = -2.0;
-    limiter.knee.value = 2.5;
-    limiter.ratio.value = 16;
-    limiter.attack.value = 0.0015;
-    limiter.release.value = 0.075;
+      limiter = ctx.createDynamicsCompressor();
+      limiter.threshold.value = -1.8;
+      limiter.knee.value = 2.5;
+      limiter.ratio.value = 16;
+      limiter.attack.value = 0.0015;
+      limiter.release.value = 0.08;
+    }
 
     masterGain = ctx.createGain();
     masterGain.gain.value = muted ? 0 : MASTER_TARGET_GAIN;
 
     masterBus.connect(busHighpass);
-    busHighpass.connect(compressor);
-    compressor.connect(limiter);
-    limiter.connect(masterGain);
+    if (compressor && limiter) {
+      busHighpass.connect(compressor);
+      compressor.connect(limiter);
+      limiter.connect(masterGain);
+    } else {
+      busHighpass.connect(masterGain);
+    }
     masterGain.connect(ctx.destination);
 
     // Slow-motion bed filter & duck stage (engine + wind route through here; SFX bypasses for crisp crash clarity)
     bedLowpass = ctx.createBiquadFilter();
     bedLowpass.type = 'lowpass';
-    bedLowpass.frequency.value = Math.min(BED_OPEN_FREQ, maxSafeFreq);
+    bedLowpass.frequency.value = clampFreq(BED_OPEN_FREQ);
     bedLowpass.Q.value = 0.707;
 
     slowMoDuckGain = ctx.createGain();
@@ -424,178 +490,193 @@ export function createAudio() {
     sfxGain.gain.value = 0.88;
     sfxGain.connect(masterBus);
 
-    // Pre-generate noise buffers & soft-clip waveshaper curves
-    pinkStereoBuffer = createPinkNoiseBuffer(ctx, 2.8, 2);
-    pinkMonoBuffer = createPinkNoiseBuffer(ctx, 2.2, 1);
-    whiteMonoBuffer = createWhiteNoiseBuffer(ctx, 1.5, 1);
-    crunchCurve = createSoftClipCurve(2.6, 1024);
-    roarCurve = createSoftClipCurve(1.85, 512);
+    // Pre-generate seamless noise buffers & soft-clip waveshaper curves
+    pinkStereoBuffer = createPinkNoiseBuffer(ctx, 3.2, 2);
+    pinkMonoBuffer = createPinkNoiseBuffer(ctx, 2.6, 1);
+    whiteMonoBuffer = createWhiteNoiseBuffer(ctx, 1.8, 1);
+    crunchCurve = createSoftClipCurve(2.5, 1024);
+    roarCurve = createSoftClipCurve(1.52, 512);
 
-    // --- Supersonic Afterburner Engine Layers ---
-    // Layer A: Deep low-end sub-rumble
+    // --- Warm Supersonic Jet Engine Layers ---
+    // Layer A: Rich low-end sub-rumble foundation
     oscSub = ctx.createOscillator();
     oscSub.type = 'sine';
-    oscSub.frequency.value = 38;
+    oscSub.frequency.value = 36;
 
     subFilter = ctx.createBiquadFilter();
     subFilter.type = 'lowpass';
-    subFilter.frequency.value = 95;
-    subFilter.Q.value = 0.9;
+    subFilter.frequency.value = clampFreq(88);
+    subFilter.Q.value = 0.85;
 
     subGain = ctx.createGain();
-    subGain.gain.value = 0.16;
+    subGain.gain.value = 0.18;
 
     oscSub.connect(subFilter);
     subFilter.connect(subGain);
     subGain.connect(engineGain);
 
-    // Layer B: Warm sawtooth turbine core through resonant lowpass
+    // Layer B: Warm sawtooth turbine core through smooth resonant lowpass
     oscCore = ctx.createOscillator();
     oscCore.type = 'sawtooth';
-    oscCore.frequency.value = 54;
+    oscCore.frequency.value = 50;
 
     coreFilter = ctx.createBiquadFilter();
     coreFilter.type = 'lowpass';
-    coreFilter.frequency.value = 210;
-    coreFilter.Q.value = 1.75;
+    coreFilter.frequency.value = clampFreq(195);
+    coreFilter.Q.value = 1.35;
 
     coreGain = ctx.createGain();
-    coreGain.gain.value = 0.22;
+    coreGain.gain.value = 0.18;
 
     oscCore.connect(coreFilter);
     coreFilter.connect(coreGain);
     coreGain.connect(engineGain);
 
-    // Layer C: Triangle harmonic body (reads warmly on mobile speakers)
+    // Layer C: Triangle harmonic body (warm turbine presence on mobile & laptop speakers)
     oscBody = ctx.createOscillator();
     oscBody.type = 'triangle';
-    oscBody.frequency.value = 108;
+    oscBody.frequency.value = 100;
 
     bodyFilter = ctx.createBiquadFilter();
     bodyFilter.type = 'bandpass';
-    bodyFilter.frequency.value = 290;
-    bodyFilter.Q.value = 1.25;
+    bodyFilter.frequency.value = clampFreq(260);
+    bodyFilter.Q.value = 1.05;
 
     bodyGain = ctx.createGain();
-    bodyGain.gain.value = 0.17;
+    bodyGain.gain.value = 0.15;
 
     oscBody.connect(bodyFilter);
     bodyFilter.connect(bodyGain);
     bodyGain.connect(engineGain);
 
-    // Layer D: Twin-spool supersonic compressor scream (softly lowpass-tamed)
+    // Layer D: Restrained silky high-altitude twin-spool air-whine (cinematic sheen, never shrill)
     whineFilter = ctx.createBiquadFilter();
     whineFilter.type = 'lowpass';
-    whineFilter.frequency.value = 1800;
-    whineFilter.Q.value = 0.9;
+    whineFilter.frequency.value = clampFreq(1180);
+    whineFilter.Q.value = 0.72;
     whineFilter.connect(engineGain);
 
     oscWhine = ctx.createOscillator();
     oscWhine.type = 'sine';
-    oscWhine.frequency.value = 480;
+    oscWhine.frequency.value = 340;
 
     whineGain = ctx.createGain();
-    whineGain.gain.value = 0.018;
+    whineGain.gain.value = 0.008;
 
     oscWhine.connect(whineGain);
     whineGain.connect(whineFilter);
 
     oscWhineHigh = ctx.createOscillator();
     oscWhineHigh.type = 'sine';
-    oscWhineHigh.frequency.value = 720;
+    oscWhineHigh.frequency.value = 509;
 
     whineHighGain = ctx.createGain();
-    whineHighGain.gain.value = 0.008;
+    whineHighGain.gain.value = 0.003;
 
     oscWhineHigh.connect(whineHighGain);
     whineHighGain.connect(whineFilter);
 
-    // Subtle organic twin-engine pitch shimmer
+    // Subtle organic twin-spool pitch shimmer
     flutterLfo = ctx.createOscillator();
     flutterLfo.type = 'sine';
-    flutterLfo.frequency.value = 6.4;
+    flutterLfo.frequency.value = 5.6;
 
     flutterGain = ctx.createGain();
-    flutterGain.gain.value = 1.45;
+    flutterGain.gain.value = 1.15;
 
     flutterLfo.connect(flutterGain);
     flutterGain.connect(oscBody.frequency);
 
-    // Shared jet exhaust pink noise driving parallel roar + aggressive hiss layers
+    // Shared jet exhaust pink noise driving parallel roar + smooth upper wash layers
     jetNoiseSrc = ctx.createBufferSource();
     jetNoiseSrc.buffer = pinkMonoBuffer;
     jetNoiseSrc.loop = true;
 
-    // Layer E: Low-mid saturated afterburner roar
+    // Layer E: Warm saturated low-mid jet exhaust roar
     jetRoarFilter = ctx.createBiquadFilter();
     jetRoarFilter.type = 'bandpass';
-    jetRoarFilter.frequency.value = 340;
-    jetRoarFilter.Q.value = 0.95;
+    jetRoarFilter.frequency.value = clampFreq(290);
+    jetRoarFilter.Q.value = 0.78;
 
-    jetRoarShaper = ctx.createWaveShaper();
-    jetRoarShaper.curve = roarCurve;
-    jetRoarShaper.oversample = 'none';
+    jetRoarShaper = maybeCreateWaveShaper(ctx, roarCurve);
 
     jetRoarGain = ctx.createGain();
-    jetRoarGain.gain.value = 0.18;
+    jetRoarGain.gain.value = 0.20;
 
     jetNoiseSrc.connect(jetRoarFilter);
-    jetRoarFilter.connect(jetRoarShaper);
-    jetRoarShaper.connect(jetRoarGain);
+    if (jetRoarShaper) {
+      jetRoarFilter.connect(jetRoarShaper);
+      jetRoarShaper.connect(jetRoarGain);
+    } else {
+      jetRoarFilter.connect(jetRoarGain);
+    }
     jetRoarGain.connect(engineGain);
 
-    // Layer F: Aggressive high-speed jet turbine air hiss
-    jetHissFilter = ctx.createBiquadFilter();
-    jetHissFilter.type = 'bandpass';
-    jetHissFilter.frequency.value = 1650;
-    jetHissFilter.Q.value = 0.85;
+    // Layer F: Sculpted smooth upper jet exhaust wash (pink-noise based, silky air roar)
+    jetWashFilter = ctx.createBiquadFilter();
+    jetWashFilter.type = 'bandpass';
+    jetWashFilter.frequency.value = clampFreq(1280);
+    jetWashFilter.Q.value = 0.65;
 
-    jetHissGain = ctx.createGain();
-    jetHissGain.gain.value = 0.11;
+    jetWashGain = ctx.createGain();
+    jetWashGain.gain.value = 0.07;
 
-    jetNoiseSrc.connect(jetHissFilter);
-    jetHissFilter.connect(jetHissGain);
-    jetHissGain.connect(engineGain);
+    jetNoiseSrc.connect(jetWashFilter);
+    jetWashFilter.connect(jetWashGain);
+    jetWashGain.connect(engineGain);
 
-    // Subtle afterburner shock-diamond rumble modulation
+    // Subtle shock-diamond rumble modulation
     burnLfo = ctx.createOscillator();
     burnLfo.type = 'sine';
-    burnLfo.frequency.value = 15.5;
+    burnLfo.frequency.value = 12.5;
 
     burnLfoGain = ctx.createGain();
-    burnLfoGain.gain.value = 14;
+    burnLfoGain.gain.value = 10;
 
     burnLfo.connect(burnLfoGain);
     burnLfoGain.connect(jetRoarFilter.frequency);
 
-    // --- Coastal Wind & Canyon Wall-Reflection Layers ---
+    // --- Coastal Slipstream, Hard-Bank Carving Rush & Canyon Doppler Reflections ---
     windSrc = ctx.createBufferSource();
     windSrc.buffer = pinkStereoBuffer;
     windSrc.loop = true;
 
     windHighpass = ctx.createBiquadFilter();
     windHighpass.type = 'highpass';
-    windHighpass.frequency.value = 140;
+    windHighpass.frequency.value = clampFreq(125);
     windHighpass.Q.value = 0.7;
 
     windFilter = ctx.createBiquadFilter();
     windFilter.type = 'bandpass';
-    windFilter.frequency.value = 520;
-    windFilter.Q.value = 0.68;
+    windFilter.frequency.value = clampFreq(460);
+    windFilter.Q.value = 0.62;
 
     windBedGain = ctx.createGain();
-    windBedGain.gain.value = 0.28;
+    windBedGain.gain.value = 0.25;
 
     windSrc.connect(windHighpass);
     windHighpass.connect(windFilter);
     windFilter.connect(windBedGain);
     windBedGain.connect(windGain);
 
-    // Bank-driven aerodynamic wing-buffet rush
+    // Bank-linked low-mid G-load carving buffet
+    bankBuffetFilter = ctx.createBiquadFilter();
+    bankBuffetFilter.type = 'bandpass';
+    bankBuffetFilter.frequency.value = clampFreq(340);
+    bankBuffetFilter.Q.value = 1.15;
+
+    bankBuffetGain = ctx.createGain();
+    bankBuffetGain.gain.value = 0.0;
+
+    windHighpass.connect(bankBuffetFilter);
+    bankBuffetFilter.connect(bankBuffetGain);
+    bankBuffetGain.connect(windGain);
+
+    // Bank-linked crisp canopy / wing-slipstream rush
     bankRushFilter = ctx.createBiquadFilter();
     bankRushFilter.type = 'bandpass';
-    bankRushFilter.frequency.value = 1350;
-    bankRushFilter.Q.value = 1.25;
+    bankRushFilter.frequency.value = clampFreq(1450);
+    bankRushFilter.Q.value = 1.05;
 
     bankRushGain = ctx.createGain();
     bankRushGain.gain.value = 0.0;
@@ -604,38 +685,50 @@ export function createAudio() {
     bankRushFilter.connect(bankRushGain);
     bankRushGain.connect(windGain);
 
-    // Wall-proximity dual resonant canyon reflection whoosh (zero extra BufferSource)
+    // Wall-proximity dual resonant Doppler canyon reflection whoosh (zero extra BufferSource)
     canyonFilterA = ctx.createBiquadFilter();
     canyonFilterA.type = 'bandpass';
-    canyonFilterA.frequency.value = 620;
-    canyonFilterA.Q.value = 3.2;
+    canyonFilterA.frequency.value = clampFreq(520);
+    canyonFilterA.Q.value = 2.6;
 
     canyonGainA = ctx.createGain();
     canyonGainA.gain.value = 0.0;
 
+    canyonPannerA = maybeCreateStereoPanner(ctx);
     windHighpass.connect(canyonFilterA);
     canyonFilterA.connect(canyonGainA);
-    canyonGainA.connect(windGain);
+    if (canyonPannerA) {
+      canyonGainA.connect(canyonPannerA);
+      canyonPannerA.connect(windGain);
+    } else {
+      canyonGainA.connect(windGain);
+    }
 
     canyonFilterB = ctx.createBiquadFilter();
     canyonFilterB.type = 'bandpass';
-    canyonFilterB.frequency.value = 1480;
-    canyonFilterB.Q.value = 3.8;
+    canyonFilterB.frequency.value = clampFreq(1380);
+    canyonFilterB.Q.value = 3.2;
 
     canyonGainB = ctx.createGain();
     canyonGainB.gain.value = 0.0;
 
+    canyonPannerB = maybeCreateStereoPanner(ctx);
     windHighpass.connect(canyonFilterB);
     canyonFilterB.connect(canyonGainB);
-    canyonGainB.connect(windGain);
+    if (canyonPannerB) {
+      canyonGainB.connect(canyonPannerB);
+      canyonPannerB.connect(windGain);
+    } else {
+      canyonGainB.connect(windGain);
+    }
 
     // Slow coastal breeze breathing LFO
     windLfo = ctx.createOscillator();
     windLfo.type = 'sine';
-    windLfo.frequency.value = 0.27;
+    windLfo.frequency.value = 0.22;
 
     windLfoGain = ctx.createGain();
-    windLfoGain.gain.value = 48;
+    windLfoGain.gain.value = 44;
 
     windLfo.connect(windLfoGain);
     windLfoGain.connect(windFilter.frequency);
@@ -653,10 +746,10 @@ export function createAudio() {
     windLfo.start();
 
     applyModeTargets(true);
-    // Fade in master smoothly on first unlock so there is zero pop
+    // Fade in master smoothly on first unlock so there is zero click/pop
     if (!muted) {
       const now = ctx.currentTime;
-      masterGain.gain.setValueAtTime(0.0, now);
+      setParamValue(masterGain.gain, 0.0, now);
       setParamTarget(masterGain.gain, MASTER_TARGET_GAIN, now, 0.08);
     }
   }
@@ -668,10 +761,8 @@ export function createAudio() {
       const src = ctx.createBufferSource();
       src.buffer = silent;
       src.connect(ctx.destination);
+      trackOneShot(src);
       src.start(0);
-      src.onended = () => {
-        safeDisconnect(src);
-      };
       iosUnlocked = true;
     } catch {
       // Non-fatal
@@ -725,14 +816,21 @@ export function createAudio() {
     const targetWall = clamp(wallProximity, 0, 1);
     const targetTimeScale = clamp(timeScale, 0.08, 1.25);
 
-    const bankAlpha = 1 - Math.exp(-step * 9.0);
-    const speedAlpha = 1 - Math.exp(-step * 5.2);
-    const wallAlpha = 1 - Math.exp(-step * 11.5);
+    const bankAlpha = 1 - Math.exp(-step * 9.5);
+    const speedAlpha = 1 - Math.exp(-step * 5.0);
+    const wallAlpha = 1 - Math.exp(-step * 12.0);
+    const wallVelAlpha = 1 - Math.exp(-step * 9.0);
     const timeAlpha = 1 - Math.exp(-step * 14.0);
 
     smoothBank += (targetBank - smoothBank) * bankAlpha;
     smoothSpeed += (targetSpeed - smoothSpeed) * speedAlpha;
     smoothWall += (targetWall - smoothWall) * wallAlpha;
+
+    // Velocity estimate drives Doppler reflection shift as the jet closes on or leaves a sea cliff
+    const rawWallVel = step > 0.0005 ? clamp((smoothWall - prevSmoothWall) / step, -2.5, 2.5) : 0;
+    smoothWallVel += (rawWallVel - smoothWallVel) * wallVelAlpha;
+    prevSmoothWall = smoothWall;
+
     smoothTimeScale += (targetTimeScale - smoothTimeScale) * timeAlpha;
     engineSwellTime += step * smoothTimeScale;
 
@@ -741,12 +839,11 @@ export function createAudio() {
     // --- Slow-Motion Audio Drop (active in both playing and gameover crash states) ---
     const slowFactor = clamp((1 - smoothTimeScale) / 0.78, 0, 1);
     const slowCurve = Math.pow(slowFactor, 0.75);
-    const targetBedFreq = clamp(
+    const targetBedFreq = clampFreq(
       BED_OPEN_FREQ * Math.pow(BED_SLOWMO_FREQ / BED_OPEN_FREQ, slowCurve),
-      160,
-      maxSafeFreq
+      160
     );
-    const targetBedQ = 0.707 + 2.2 * slowFactor;
+    const targetBedQ = 0.707 + 2.1 * slowFactor;
     const targetDuck = 1.0 - 0.56 * slowFactor;
     const pitchScale = 0.40 + 0.60 * clamp(smoothTimeScale, 0, 1.15);
 
@@ -761,89 +858,108 @@ export function createAudio() {
     }
 
     if (mode === 'playing') {
-      const slowBreath = Math.sin(engineSwellTime * 0.95) * 0.018;
+      const slowBreath = Math.sin(engineSwellTime * 0.85) * 0.016;
       const bankLoad = smoothBank * smoothBank;
+      const buffetCurve = Math.pow(smoothBank, 1.55);
       const speedClamped = clamp(smoothSpeed, 0, 1.35);
       const speedPower = speedClamped * speedClamped * 0.35 + speedClamped * 0.65;
-      const wallLoad = smoothWall * smoothWall * 0.55 + smoothWall * 0.45;
-      const rockRibFlutter = Math.sin(engineSwellTime * 11.5) * 0.14 * smoothWall;
+      const wallLoad = smoothWall * smoothWall * 0.52 + smoothWall * 0.48;
+      const doppler = clamp(1.0 + smoothWallVel * 0.24, 0.72, 1.38);
+      const approachBoost = 1.0 + 0.20 * clamp(smoothWallVel, -0.5, 1.0);
+      const rockRibFlutter = Math.sin(engineSwellTime * 13.0) * 0.16 * smoothWall;
 
-      // Supersonic afterburner pitches climb unmistakably with speed & banking (900 m/s combat feel)
-      const subFreq = clamp((36 + 20 * speedPower + 6 * smoothBank) * pitchScale, 20, 120);
-      const coreFreq = clamp((52 + 42 * speedClamped + 16 * smoothBank + slowBreath * 18) * pitchScale, 26, 175);
-      const bodyFreq = coreFreq * 2.0;
-      const whineFreq = clamp((440 + 820 * speedPower + 260 * smoothBank) * pitchScale, 140, 2250);
-      const whineHighFreq = clamp(whineFreq * 1.502, 210, 3150);
+      // Rich warm supersonic turbine register (exciting 900 m/s climb without shrillness)
+      const subFreq = clampFreq((34 + 17 * speedPower + 4.5 * smoothBank) * pitchScale, 20);
+      const coreFreq = clampFreq((48 + 30 * speedClamped + 11 * smoothBank + slowBreath * 12) * pitchScale, 24);
+      const bodyFreq = clampFreq(coreFreq * 2.0, 48);
+      const whineFreq = clamp((290 + 380 * speedPower + 120 * smoothBank) * pitchScale, 130, 1180);
+      const whineHighFreq = clamp(whineFreq * 1.498, 195, 1720);
 
       setParamTarget(oscSub.frequency, subFreq, now, 0.05);
       setParamTarget(oscCore.frequency, coreFreq, now, 0.05);
       setParamTarget(oscBody.frequency, bodyFreq, now, 0.05);
-      setParamTarget(oscWhine.frequency, whineFreq, now, 0.05);
-      setParamTarget(oscWhineHigh.frequency, whineHighFreq, now, 0.05);
+      setParamTarget(oscWhine.frequency, whineFreq, now, 0.055);
+      setParamTarget(oscWhineHigh.frequency, whineHighFreq, now, 0.055);
 
-      // Sub rumble & core warmth climb smoothly into fierce supersonic roar
-      setParamTarget(subGain.gain, 0.14 + 0.18 * speedPower + 0.05 * smoothBank, now, 0.06);
-      setParamTarget(coreFilter.frequency, clamp(210 + 560 * speedPower + 280 * bankLoad, 130, maxSafeFreq), now, 0.05);
-      setParamTarget(coreFilter.Q, 1.7 + 1.0 * smoothBank + 0.45 * speedClamped, now, 0.06);
-      setParamTarget(coreGain.gain, 0.19 + 0.12 * speedPower + 0.06 * smoothBank, now, 0.055);
-      setParamTarget(bodyFilter.frequency, clamp(280 + 520 * speedPower + 240 * smoothBank, 160, maxSafeFreq), now, 0.05);
-      setParamTarget(bodyGain.gain, 0.14 + 0.09 * speedPower + 0.05 * smoothBank, now, 0.055);
+      // Deep velvety sub-rumble & resonant turbine body
+      setParamTarget(subGain.gain, 0.17 + 0.17 * speedPower + 0.04 * smoothBank, now, 0.06);
+      setParamTarget(coreFilter.frequency, clampFreq(190 + 340 * speedPower + 180 * bankLoad, 120), now, 0.05);
+      setParamTarget(coreFilter.Q, 1.35 + 0.65 * smoothBank + 0.28 * speedClamped, now, 0.06);
+      setParamTarget(coreGain.gain, 0.16 + 0.09 * speedPower + 0.045 * smoothBank, now, 0.055);
+      setParamTarget(bodyFilter.frequency, clampFreq(250 + 360 * speedPower + 170 * smoothBank, 150), now, 0.05);
+      setParamTarget(bodyGain.gain, 0.14 + 0.08 * speedPower + 0.035 * smoothBank, now, 0.055);
 
-      // Twin-spool supersonic turbine scream (tamed by whineFilter so zero ear fatigue)
-      setParamTarget(whineFilter.frequency, clamp(1600 + 1850 * speedPower + 420 * smoothBank, 900, Math.min(3900, maxSafeFreq)), now, 0.06);
-      setParamTarget(whineGain.gain, 0.011 + 0.040 * speedPower + 0.022 * smoothBank, now, 0.055);
-      setParamTarget(whineHighGain.gain, 0.004 + 0.019 * speedPower + 0.011 * smoothBank, now, 0.055);
+      // Restrained silky high-altitude air-whine (cinematic sheen, zero fatigue)
+      setParamTarget(whineFilter.frequency, Math.min(1950, clampFreq(980 + 820 * speedPower + 220 * smoothBank, 600)), now, 0.065);
+      setParamTarget(whineGain.gain, 0.006 + 0.016 * speedPower + 0.009 * smoothBank, now, 0.06);
+      setParamTarget(whineHighGain.gain, 0.002 + 0.007 * speedPower + 0.004 * smoothBank, now, 0.06);
 
-      // Layered afterburner roar + aggressive turbine exhaust hiss
-      setParamTarget(jetRoarFilter.frequency, clamp(270 + 460 * speedPower + 240 * smoothBank, 150, 1550), now, 0.05);
-      setParamTarget(jetRoarGain.gain, 0.15 + 0.25 * speedPower + 0.12 * smoothBank, now, 0.055);
-      setParamTarget(burnLfo.frequency, clamp(13 + 12 * speedClamped + 5 * smoothBank, 7, 34), now, 0.08);
-      setParamTarget(burnLfoGain.gain, 10 + 34 * speedPower + 14 * smoothBank, now, 0.08);
+      // Sculpted smooth exhaust roar + airy upper turbine wash
+      setParamTarget(jetRoarFilter.frequency, clampFreq(240 + 340 * speedPower + 165 * smoothBank, 140), now, 0.05);
+      setParamTarget(jetRoarGain.gain, 0.18 + 0.22 * speedPower + 0.09 * smoothBank, now, 0.055);
+      setParamTarget(burnLfo.frequency, clamp(11 + 8.5 * speedClamped + 3.5 * smoothBank, 6, 26), now, 0.08);
+      setParamTarget(burnLfoGain.gain, 8 + 20 * speedPower + 9 * smoothBank, now, 0.08);
 
-      setParamTarget(jetHissFilter.frequency, clamp(1450 + 2600 * speedPower + 800 * smoothBank, 550, Math.min(5400, maxSafeFreq)), now, 0.05);
-      setParamTarget(jetHissGain.gain, 0.07 + 0.23 * speedPower + 0.10 * smoothBank, now, 0.055);
+      setParamTarget(jetWashFilter.frequency, Math.min(3200, clampFreq(980 + 1350 * speedPower + 520 * smoothBank, 520)), now, 0.05);
+      setParamTarget(jetWashGain.gain, 0.06 + 0.14 * speedPower + 0.06 * smoothBank, now, 0.055);
 
-      // Coastal wind bed + bank-driven wing-buffet rush
-      setParamTarget(windFilter.frequency, clamp(420 + 780 * speedPower + 520 * smoothBank, 220, maxSafeFreq), now, 0.06);
-      setParamTarget(windBedGain.gain, 0.21 + 0.21 * speedPower + 0.12 * smoothBank, now, 0.06);
-      setParamTarget(bankRushFilter.frequency, clamp(1250 + 920 * speedPower + 1080 * smoothBank, 420, maxSafeFreq), now, 0.045);
-      setParamTarget(bankRushGain.gain, 0.016 + 0.25 * bankLoad, now, 0.045);
+      // Coastal wind bed + dual-layer bank carving rush
+      setParamTarget(windFilter.frequency, clampFreq(390 + 580 * speedPower + 360 * smoothBank, 210), now, 0.06);
+      setParamTarget(windBedGain.gain, 0.22 + 0.19 * speedPower + 0.08 * smoothBank, now, 0.06);
 
-      // Thrilling canyon wall-proximity reflection whoosh
-      const canyonFreqA = clamp(440 + 1320 * wallLoad + 220 * speedClamped + rockRibFlutter * 180, 240, maxSafeFreq);
-      const canyonFreqB = clamp(1020 + 2250 * wallLoad + 420 * speedClamped - rockRibFlutter * 340, 480, maxSafeFreq);
-      setParamTarget(canyonFilterA.frequency, canyonFreqA, now, 0.04);
-      setParamTarget(canyonFilterA.Q, 2.6 + 2.8 * smoothWall, now, 0.05);
-      setParamTarget(canyonGainA.gain, 0.26 * wallLoad * (0.65 + 0.35 * speedClamped), now, 0.04);
+      setParamTarget(bankBuffetFilter.frequency, clampFreq(260 + 260 * speedPower + 220 * smoothBank, 180), now, 0.045);
+      setParamTarget(bankBuffetGain.gain, 0.19 * buffetCurve * (0.65 + 0.35 * speedClamped), now, 0.045);
 
-      setParamTarget(canyonFilterB.frequency, canyonFreqB, now, 0.04);
-      setParamTarget(canyonFilterB.Q, 3.0 + 3.0 * smoothWall, now, 0.05);
-      setParamTarget(canyonGainB.gain, 0.18 * wallLoad * (0.6 + 0.4 * speedClamped), now, 0.04);
+      setParamTarget(bankRushFilter.frequency, Math.min(3800, clampFreq(1050 + 860 * speedPower + 1180 * smoothBank, 420)), now, 0.045);
+      setParamTarget(bankRushGain.gain, 0.015 + 0.28 * bankLoad * (0.6 + 0.4 * speedClamped), now, 0.045);
+
+      // Thrilling canyon-wall skim Doppler reflection whoosh
+      const canyonFreqA = clampFreq((310 + 960 * wallLoad + 190 * speedClamped + rockRibFlutter * 140) * doppler, 200);
+      const canyonFreqB = Math.min(4400, clampFreq((880 + 1780 * wallLoad + 360 * speedClamped - rockRibFlutter * 280) * doppler, 420));
+
+      setParamTarget(canyonFilterA.frequency, canyonFreqA, now, 0.038);
+      setParamTarget(canyonFilterA.Q, 2.3 + 2.6 * smoothWall, now, 0.05);
+      setParamTarget(canyonGainA.gain, 0.30 * wallLoad * (0.6 + 0.4 * speedClamped) * approachBoost, now, 0.038);
+
+      setParamTarget(canyonFilterB.frequency, canyonFreqB, now, 0.038);
+      setParamTarget(canyonFilterB.Q, 2.8 + 2.8 * smoothWall, now, 0.05);
+      setParamTarget(canyonGainB.gain, 0.21 * wallLoad * (0.55 + 0.45 * speedClamped) * approachBoost, now, 0.038);
+
+      if (canyonPannerA && canyonPannerA.pan) {
+        setParamTarget(canyonPannerA.pan, -0.22 * Math.sin(engineSwellTime * 1.9) * smoothWall, now, 0.08);
+      }
+      if (canyonPannerB && canyonPannerB.pan) {
+        setParamTarget(canyonPannerB.pan, 0.22 * Math.sin(engineSwellTime * 1.9 + 0.6) * smoothWall, now, 0.08);
+      }
     } else if (mode === 'title') {
-      const breeze = Math.sin(engineSwellTime * 0.55) * 0.04;
-      const coreFreq = 48 + 4 * smoothBank;
-      setParamTarget(oscSub.frequency, 36 + 2 * smoothBank, now, 0.16);
+      const breeze = Math.sin(engineSwellTime * 0.50) * 0.04;
+      const coreFreq = 46 + 3.5 * smoothBank;
+      setParamTarget(oscSub.frequency, 35 + 1.8 * smoothBank, now, 0.16);
       setParamTarget(oscCore.frequency, coreFreq, now, 0.14);
       setParamTarget(oscBody.frequency, coreFreq * 2.0, now, 0.14);
-      setParamTarget(oscWhine.frequency, 340 + 28 * smoothBank, now, 0.16);
-      setParamTarget(oscWhineHigh.frequency, 510 + 42 * smoothBank, now, 0.16);
-      setParamTarget(coreFilter.frequency, 175 + 45 * smoothBank, now, 0.16);
-      setParamTarget(jetRoarFilter.frequency, 330 + 70 * smoothBank, now, 0.16);
-      setParamTarget(jetRoarGain.gain, 0.13, now, 0.2);
-      setParamTarget(jetHissGain.gain, 0.05, now, 0.2);
-      setParamTarget(whineGain.gain, 0.008, now, 0.2);
-      setParamTarget(whineHighGain.gain, 0.003, now, 0.2);
+      setParamTarget(oscWhine.frequency, 260 + 22 * smoothBank, now, 0.16);
+      setParamTarget(oscWhineHigh.frequency, 390 + 33 * smoothBank, now, 0.16);
+      setParamTarget(coreFilter.frequency, clampFreq(168 + 38 * smoothBank, 110), now, 0.16);
+      setParamTarget(jetRoarFilter.frequency, clampFreq(285 + 60 * smoothBank, 140), now, 0.16);
+      setParamTarget(jetRoarGain.gain, 0.15, now, 0.2);
+      setParamTarget(jetWashGain.gain, 0.045, now, 0.2);
+      setParamTarget(whineFilter.frequency, clampFreq(980, 500), now, 0.2);
+      setParamTarget(whineGain.gain, 0.004, now, 0.2);
+      setParamTarget(whineHighGain.gain, 0.0015, now, 0.2);
 
-      setParamTarget(windFilter.frequency, 420 + 130 * smoothBank + breeze * 180, now, 0.18);
-      setParamTarget(windBedGain.gain, 0.26 + 0.05 * smoothBank, now, 0.2);
-      setParamTarget(bankRushGain.gain, 0.04 * smoothBank, now, 0.14);
-      setParamTarget(canyonGainA.gain, 0, now, 0.14);
-      setParamTarget(canyonGainB.gain, 0, now, 0.14);
+      setParamTarget(windFilter.frequency, clampFreq(390 + 110 * smoothBank + breeze * 160, 200), now, 0.18);
+      setParamTarget(windBedGain.gain, 0.26 + 0.04 * smoothBank, now, 0.2);
+      setParamTarget(bankBuffetGain.gain, 0.0, now, 0.16);
+      setParamTarget(bankRushGain.gain, 0.03 * smoothBank, now, 0.14);
+      setParamTarget(canyonGainA.gain, 0.0, now, 0.14);
+      setParamTarget(canyonGainB.gain, 0.0, now, 0.14);
     } else if (mode === 'gameover') {
-      // Gentle residual coastal air + fading canyon echo under slow-mo filter
-      setParamTarget(windFilter.frequency, clamp(330 + 140 * smoothWall, 180, maxSafeFreq), now, 0.2);
-      setParamTarget(canyonGainA.gain, 0.05 * smoothWall, now, 0.12);
-      setParamTarget(canyonGainB.gain, 0.03 * smoothWall, now, 0.12);
+      // Gentle residual coastal breeze + fading cliff echo under slow-mo filter
+      setParamTarget(windFilter.frequency, clampFreq(320 + 120 * smoothWall, 180), now, 0.2);
+      setParamTarget(bankBuffetGain.gain, 0.0, now, 0.14);
+      setParamTarget(bankRushGain.gain, 0.0, now, 0.14);
+      setParamTarget(canyonGainA.gain, 0.045 * smoothWall, now, 0.12);
+      setParamTarget(canyonGainB.gain, 0.025 * smoothWall, now, 0.12);
     }
   }
 
@@ -854,24 +970,24 @@ export function createAudio() {
 
     const now = ctx.currentTime;
 
-    // 1. Afterburner ignition punch
+    // 1. Warm afterburner ignition punch
     const ignite = ctx.createOscillator();
     const igniteGain = ctx.createGain();
     ignite.type = 'sine';
-    ignite.frequency.setValueAtTime(118, now);
-    ignite.frequency.exponentialRampToValueAtTime(48, now + 0.22);
+    ignite.frequency.setValueAtTime(124, now);
+    ignite.frequency.exponentialRampToValueAtTime(44, now + 0.24);
 
     igniteGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    igniteGain.gain.linearRampToValueAtTime(0.32, now + 0.012);
-    igniteGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.26);
+    rampParamLinear(igniteGain.gain, 0.34, now + 0.014);
+    rampParamExp(igniteGain.gain, MIN_EXP_GAIN, now + 0.29);
 
     ignite.connect(igniteGain);
     igniteGain.connect(sfxGain);
     ignite.start(now);
-    ignite.stop(now + 0.28);
+    ignite.stop(now + 0.31);
     trackOneShot(ignite, [igniteGain]);
 
-    // 2. Crisp uplifting turbine spool sweep (clean harmonic fifth)
+    // 2. Silky uplifting turbine spool fifth
     const sweep1 = ctx.createOscillator();
     const sweep2 = ctx.createOscillator();
     const sweepFilter = ctx.createBiquadFilter();
@@ -880,22 +996,22 @@ export function createAudio() {
     sweep1.type = 'triangle';
     sweep2.type = 'sine';
     sweep1.frequency.setValueAtTime(196, now); // G3
-    sweep1.frequency.exponentialRampToValueAtTime(392, now + 0.22); // G4
-    sweep1.frequency.exponentialRampToValueAtTime(523.25, now + 0.44); // C5
+    sweep1.frequency.exponentialRampToValueAtTime(392, now + 0.24); // G4
+    sweep1.frequency.exponentialRampToValueAtTime(523.25, now + 0.48); // C5
 
     sweep2.frequency.setValueAtTime(293.66, now); // D4
-    sweep2.frequency.exponentialRampToValueAtTime(587.33, now + 0.28); // D5
-    sweep2.frequency.exponentialRampToValueAtTime(783.99, now + 0.48); // G5
+    sweep2.frequency.exponentialRampToValueAtTime(587.33, now + 0.30); // D5
+    sweep2.frequency.exponentialRampToValueAtTime(783.99, now + 0.52); // G5
 
     sweepFilter.type = 'lowpass';
-    sweepFilter.frequency.setValueAtTime(780, now);
-    sweepFilter.frequency.exponentialRampToValueAtTime(3400, now + 0.24);
-    sweepFilter.frequency.exponentialRampToValueAtTime(1450, now + 0.56);
+    sweepFilter.frequency.setValueAtTime(clampFreq(680), now);
+    sweepFilter.frequency.exponentialRampToValueAtTime(clampFreq(2450), now + 0.26);
+    sweepFilter.frequency.exponentialRampToValueAtTime(clampFreq(1150), now + 0.62);
 
     sweepGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    sweepGain.gain.linearRampToValueAtTime(0.115, now + 0.04);
-    sweepGain.gain.exponentialRampToValueAtTime(0.058, now + 0.26);
-    sweepGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.58);
+    rampParamLinear(sweepGain.gain, 0.105, now + 0.05);
+    rampParamExp(sweepGain.gain, 0.048, now + 0.29);
+    rampParamExp(sweepGain.gain, MIN_EXP_GAIN, now + 0.64);
 
     sweep1.connect(sweepFilter);
     sweep2.connect(sweepFilter);
@@ -904,123 +1020,130 @@ export function createAudio() {
 
     sweep1.start(now);
     sweep2.start(now);
-    sweep1.stop(now + 0.6);
-    sweep2.stop(now + 0.6);
+    sweep1.stop(now + 0.66);
+    sweep2.stop(now + 0.66);
     trackOneShot(sweep1, [sweepFilter, sweepGain]);
     trackOneShot(sweep2);
 
-    // 3. Supersonic takeoff air whoosh
-    const whoosh = ctx.createBufferSource();
-    whoosh.buffer = pinkMonoBuffer;
-    whoosh.loop = false;
-
-    const whooshFilter = ctx.createBiquadFilter();
-    whooshFilter.type = 'bandpass';
-    whooshFilter.Q.value = 1.45;
-    whooshFilter.frequency.setValueAtTime(250, now);
-    whooshFilter.frequency.exponentialRampToValueAtTime(2350, now + 0.28);
-    whooshFilter.frequency.exponentialRampToValueAtTime(720, now + 0.58);
-
-    const whooshGain = ctx.createGain();
-    whooshGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    whooshGain.gain.linearRampToValueAtTime(0.28, now + 0.13);
-    whooshGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.6);
-
-    whoosh.connect(whooshFilter);
-    whooshFilter.connect(whooshGain);
-    whooshGain.connect(sfxGain);
-
-    whoosh.start(now, 0, 0.62);
-    whoosh.stop(now + 0.62);
-    trackOneShot(whoosh, [whooshFilter, whooshGain]);
-  }
-
-  function playBiomeShift() {
-    if (disposed || !ctx || !sfxGain || muted) return;
-
-    const now = ctx.currentTime;
-
-    // 1. Portal shockwave warp pulse
-    const pulse = ctx.createOscillator();
-    const pulseGain = ctx.createGain();
-    pulse.type = 'sine';
-    pulse.frequency.setValueAtTime(118, now);
-    pulse.frequency.exponentialRampToValueAtTime(64, now + 0.34);
-
-    pulseGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    pulseGain.gain.linearRampToValueAtTime(0.30, now + 0.018);
-    pulseGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.40);
-
-    pulse.connect(pulseGain);
-    pulseGain.connect(sfxGain);
-    pulse.start(now);
-    pulse.stop(now + 0.42);
-    trackOneShot(pulse, [pulseGain]);
-
-    // 2. Wide uplifting atmospheric portal whoosh
+    // 3. Wide supersonic takeoff slipstream whoosh
     const whoosh = ctx.createBufferSource();
     whoosh.buffer = pinkStereoBuffer;
     whoosh.loop = false;
 
     const whooshFilter = ctx.createBiquadFilter();
     whooshFilter.type = 'bandpass';
-    whooshFilter.Q.value = 1.75;
-    whooshFilter.frequency.setValueAtTime(220, now);
-    whooshFilter.frequency.exponentialRampToValueAtTime(3400, now + 0.32);
-    whooshFilter.frequency.exponentialRampToValueAtTime(1100, now + 1.08);
+    whooshFilter.Q.value = 1.25;
+    whooshFilter.frequency.setValueAtTime(clampFreq(250), now);
+    whooshFilter.frequency.exponentialRampToValueAtTime(clampFreq(2150), now + 0.30);
+    whooshFilter.frequency.exponentialRampToValueAtTime(clampFreq(680), now + 0.66);
 
     const whooshGain = ctx.createGain();
     whooshGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    whooshGain.gain.linearRampToValueAtTime(0.30, now + 0.16);
-    whooshGain.gain.exponentialRampToValueAtTime(0.11, now + 0.48);
-    whooshGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 1.12);
+    rampParamLinear(whooshGain.gain, 0.28, now + 0.15);
+    rampParamExp(whooshGain.gain, MIN_EXP_GAIN, now + 0.68);
 
     whoosh.connect(whooshFilter);
     whooshFilter.connect(whooshGain);
     whooshGain.connect(sfxGain);
 
-    whoosh.start(now, 0, 1.15);
-    whoosh.stop(now + 1.15);
+    whoosh.start(now, 0, 0.70);
+    whoosh.stop(now + 0.70);
+    trackOneShot(whoosh, [whooshFilter, whooshGain]);
+  }
+
+  /**
+   * Uplifting atmospheric coastal chord swell (~2.1s open Dmaj9/Lydian bloom)
+   * with warm bass anchor, sweeping slipstream air wash, and soft sunlit chimes.
+   */
+  function playBiomeShift() {
+    if (disposed || !ctx || !sfxGain || muted) return;
+
+    const now = ctx.currentTime;
+
+    // 1. Warm sub-horizon anchor swell (serene, cinematic — zero harsh zap)
+    const bass = ctx.createOscillator();
+    const bassGain = ctx.createGain();
+    bass.type = 'sine';
+    bass.frequency.setValueAtTime(73.42, now); // D2
+    bass.frequency.exponentialRampToValueAtTime(73.42 * 1.003, now + 1.55);
+
+    bassGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
+    rampParamLinear(bassGain.gain, 0.22, now + 0.24);
+    rampParamExp(bassGain.gain, 0.08, now + 0.95);
+    rampParamExp(bassGain.gain, MIN_EXP_GAIN, now + 1.75);
+
+    bass.connect(bassGain);
+    bassGain.connect(sfxGain);
+    bass.start(now);
+    bass.stop(now + 1.78);
+    trackOneShot(bass, [bassGain]);
+
+    // 2. Wide sunlit coastal air bloom
+    const whoosh = ctx.createBufferSource();
+    whoosh.buffer = pinkStereoBuffer;
+    whoosh.loop = false;
+
+    const whooshFilter = ctx.createBiquadFilter();
+    whooshFilter.type = 'bandpass';
+    whooshFilter.Q.value = 1.3;
+    whooshFilter.frequency.setValueAtTime(clampFreq(220), now);
+    whooshFilter.frequency.exponentialRampToValueAtTime(clampFreq(2550), now + 0.54);
+    whooshFilter.frequency.exponentialRampToValueAtTime(clampFreq(680), now + 1.86);
+
+    const whooshGain = ctx.createGain();
+    whooshGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
+    rampParamLinear(whooshGain.gain, 0.24, now + 0.32);
+    rampParamExp(whooshGain.gain, 0.09, now + 0.92);
+    rampParamExp(whooshGain.gain, MIN_EXP_GAIN, now + 1.92);
+
+    whoosh.connect(whooshFilter);
+    whooshFilter.connect(whooshGain);
+    whooshGain.connect(sfxGain);
+
+    whoosh.start(now, 0.05, 1.94);
+    whoosh.stop(now + 1.96);
     trackOneShot(whoosh, [whooshFilter, whooshGain]);
 
-    // 3. Luminous harmonic chord bloom (open D major add9 voicing)
-    const chordFreqs = [
-      { start: 293.66, end: 293.66 * 1.004, type: 'triangle', gain: 0.095 }, // D4
-      { start: 440.0, end: 440.0 * 1.005, type: 'sine', gain: 0.078 },       // A4
-      { start: 587.33, end: 587.33 * 1.006, type: 'triangle', gain: 0.068 }, // D5
-      { start: 739.99, end: 739.99 * 1.006, type: 'sine', gain: 0.056 }      // F#5
+    // 3. Lush atmospheric chord pad swell (open Dmaj9 voicing)
+    const chordNotes = [
+      { start: 146.83, end: 147.2, type: 'sine', gain: 0.095 },     // D3
+      { start: 220.0, end: 220.6, type: 'triangle', gain: 0.064 },  // A3
+      { start: 329.63, end: 330.7, type: 'sine', gain: 0.058 },     // E4 (add9)
+      { start: 369.99, end: 371.2, type: 'triangle', gain: 0.044 }, // F#4
+      { start: 440.0, end: 441.5, type: 'sine', gain: 0.048 },      // A4
+      { start: 554.37, end: 556.0, type: 'sine', gain: 0.036 }      // C#5 (maj7 sky shimmer)
     ];
 
     const chordFilter = ctx.createBiquadFilter();
     chordFilter.type = 'lowpass';
-    chordFilter.Q.value = 1.2;
-    chordFilter.frequency.setValueAtTime(680, now);
-    chordFilter.frequency.exponentialRampToValueAtTime(Math.min(5200, maxSafeFreq), now + 0.28);
-    chordFilter.frequency.exponentialRampToValueAtTime(1600, now + 1.1);
+    chordFilter.Q.value = 0.85;
+    chordFilter.frequency.setValueAtTime(clampFreq(420), now);
+    chordFilter.frequency.exponentialRampToValueAtTime(clampFreq(3200), now + 0.56);
+    chordFilter.frequency.exponentialRampToValueAtTime(clampFreq(1080), now + 2.02);
 
     const chordBus = ctx.createGain();
     chordBus.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    chordBus.gain.linearRampToValueAtTime(1.0, now + 0.08);
-    chordBus.gain.exponentialRampToValueAtTime(0.42, now + 0.46);
-    chordBus.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 1.14);
+    rampParamLinear(chordBus.gain, 1.0, now + 0.24);
+    rampParamExp(chordBus.gain, 0.45, now + 0.96);
+    rampParamExp(chordBus.gain, MIN_EXP_GAIN, now + 2.08);
 
     chordFilter.connect(chordBus);
     chordBus.connect(sfxGain);
 
-    for (let i = 0; i < chordFreqs.length; i++) {
-      const note = chordFreqs[i];
+    for (let i = 0; i < chordNotes.length; i++) {
+      const note = chordNotes[i];
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
       osc.type = note.type;
       osc.frequency.setValueAtTime(note.start, now);
-      osc.frequency.exponentialRampToValueAtTime(note.end, now + 1.05);
-      g.gain.setValueAtTime(note.gain, now);
+      osc.frequency.exponentialRampToValueAtTime(note.end, now + 1.98);
+      setParamValue(g.gain, note.gain, now);
 
       osc.connect(g);
       g.connect(chordFilter);
 
       osc.start(now);
-      osc.stop(now + 1.16);
+      osc.stop(now + 2.12);
       if (i === 0) {
         trackOneShot(osc, [g, chordFilter, chordBus]);
       } else {
@@ -1028,11 +1151,18 @@ export function createAudio() {
       }
     }
 
-    // 4. Shimmering high portal chimes
+    // 4. Delicate sunlit harmonic chimes floating above the horizon
     const chimes = [
-      { delay: 0.05, freq: 1174.66, gain: 0.048, dur: 0.56 }, // D6
-      { delay: 0.13, freq: 1760.0, gain: 0.036, dur: 0.62 }   // A6
+      { delay: 0.14, freq: 587.33, gain: 0.036, dur: 0.92 },  // D5
+      { delay: 0.28, freq: 880.0, gain: 0.028, dur: 0.98 },   // A5
+      { delay: 0.42, freq: 1318.51, gain: 0.018, dur: 1.05 }  // E6
     ];
+
+    const chimeLp = ctx.createBiquadFilter();
+    chimeLp.type = 'lowpass';
+    chimeLp.frequency.value = clampFreq(3400);
+    chimeLp.Q.value = 0.7;
+    chimeLp.connect(sfxGain);
 
     for (let i = 0; i < chimes.length; i++) {
       const c = chimes[i];
@@ -1043,154 +1173,171 @@ export function createAudio() {
       osc.frequency.setValueAtTime(c.freq, t);
 
       g.gain.setValueAtTime(MIN_EXP_GAIN, t);
-      g.gain.linearRampToValueAtTime(c.gain, t + 0.02);
-      g.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, t + c.dur);
+      rampParamLinear(g.gain, c.gain, t + 0.045);
+      rampParamExp(g.gain, MIN_EXP_GAIN, t + c.dur);
 
       osc.connect(g);
-      g.connect(sfxGain);
+      g.connect(chimeLp);
       osc.start(t);
-      osc.stop(t + c.dur + 0.02);
-      trackOneShot(osc, [g]);
+      osc.stop(t + c.dur + 0.03);
+      if (i === chimes.length - 1) {
+        trackOneShot(osc, [g, chimeLp]);
+      } else {
+        trackOneShot(osc, [g]);
+      }
     }
   }
 
+  /**
+   * Massive cinematic supersonic slow-motion crash:
+   *  - Chest-thumping sub-bass shockwave boom
+   *  - Slow-mo resonant pitch drop
+   *  - Tight mid-low hull impact thud (mobile-speaker punch)
+   *  - Warm-saturated metallic fuselage crunch & aluminum tear
+   *  - Staggered debris crackles & ringing slow-mo metallic pings
+   *  - Wide rushing stereo ocean splash spray & deep foamy surge (~1.9s)
+   */
   function playCollision() {
     if (disposed || !ctx || !sfxGain || muted) return;
 
     const now = ctx.currentTime;
 
-    // 1. Huge sub-bass shockwave boom (120Hz -> 28Hz)
+    // 1. Huge sub-bass shockwave boom (118Hz -> 26Hz)
     const subOsc = ctx.createOscillator();
-    const subGain = ctx.createGain();
+    const subG = ctx.createGain();
     subOsc.type = 'sine';
-    subOsc.frequency.setValueAtTime(120, now);
-    subOsc.frequency.exponentialRampToValueAtTime(28, now + 0.66);
+    subOsc.frequency.setValueAtTime(118, now);
+    subOsc.frequency.exponentialRampToValueAtTime(26, now + 0.74);
 
-    subGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    subGain.gain.linearRampToValueAtTime(0.76, now + 0.006);
-    subGain.gain.exponentialRampToValueAtTime(0.28, now + 0.24);
-    subGain.gain.exponentialRampToValueAtTime(0.08, now + 0.62);
-    subGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 1.18);
+    subG.gain.setValueAtTime(MIN_EXP_GAIN, now);
+    rampParamLinear(subG.gain, 0.78, now + 0.005);
+    rampParamExp(subG.gain, 0.30, now + 0.26);
+    rampParamExp(subG.gain, 0.085, now + 0.72);
+    rampParamExp(subG.gain, MIN_EXP_GAIN, now + 1.32);
 
-    subOsc.connect(subGain);
-    subGain.connect(sfxGain);
+    subOsc.connect(subG);
+    subG.connect(sfxGain);
     subOsc.start(now);
-    subOsc.stop(now + 1.22);
-    trackOneShot(subOsc, [subGain]);
+    subOsc.stop(now + 1.36);
+    trackOneShot(subOsc, [subG]);
 
     // 2. Dramatic slow-motion resonant drop sweep
     const dropOsc = ctx.createOscillator();
     const dropFilter = ctx.createBiquadFilter();
-    const dropGain = ctx.createGain();
+    const dropG = ctx.createGain();
     dropOsc.type = 'sawtooth';
-    dropOsc.frequency.setValueAtTime(235, now);
-    dropOsc.frequency.exponentialRampToValueAtTime(36, now + 0.88);
+    dropOsc.frequency.setValueAtTime(220, now);
+    dropOsc.frequency.exponentialRampToValueAtTime(32, now + 0.98);
 
     dropFilter.type = 'lowpass';
-    dropFilter.Q.value = 3.2;
-    dropFilter.frequency.setValueAtTime(920, now);
-    dropFilter.frequency.exponentialRampToValueAtTime(90, now + 0.86);
+    dropFilter.Q.value = 2.9;
+    dropFilter.frequency.setValueAtTime(clampFreq(880), now);
+    dropFilter.frequency.exponentialRampToValueAtTime(clampFreq(78), now + 0.94);
 
-    dropGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    dropGain.gain.linearRampToValueAtTime(0.26, now + 0.02);
-    dropGain.gain.exponentialRampToValueAtTime(0.09, now + 0.42);
-    dropGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.96);
+    dropG.gain.setValueAtTime(MIN_EXP_GAIN, now);
+    rampParamLinear(dropG.gain, 0.27, now + 0.018);
+    rampParamExp(dropG.gain, 0.09, now + 0.46);
+    rampParamExp(dropG.gain, MIN_EXP_GAIN, now + 1.08);
 
     dropOsc.connect(dropFilter);
-    dropFilter.connect(dropGain);
-    dropGain.connect(sfxGain);
+    dropFilter.connect(dropG);
+    dropG.connect(sfxGain);
     dropOsc.start(now);
-    dropOsc.stop(now + 1.0);
-    trackOneShot(dropOsc, [dropFilter, dropGain]);
+    dropOsc.stop(now + 1.12);
+    trackOneShot(dropOsc, [dropFilter, dropG]);
 
-    // 3. Mid-low hull impact punch (cuts cleanly through phone speakers)
+    // 3. Tight mid-low hull impact punch (cuts cleanly through phone speakers)
     const punchOsc = ctx.createOscillator();
-    const punchGain = ctx.createGain();
+    const punchG = ctx.createGain();
     punchOsc.type = 'triangle';
-    punchOsc.frequency.setValueAtTime(192, now);
-    punchOsc.frequency.exponentialRampToValueAtTime(48, now + 0.24);
+    punchOsc.frequency.setValueAtTime(196, now);
+    punchOsc.frequency.exponentialRampToValueAtTime(46, now + 0.26);
 
-    punchGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    punchGain.gain.linearRampToValueAtTime(0.42, now + 0.004);
-    punchGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.30);
+    punchG.gain.setValueAtTime(MIN_EXP_GAIN, now);
+    rampParamLinear(punchG.gain, 0.44, now + 0.004);
+    rampParamExp(punchG.gain, MIN_EXP_GAIN, now + 0.32);
 
-    punchOsc.connect(punchGain);
-    punchGain.connect(sfxGain);
+    punchOsc.connect(punchG);
+    punchG.connect(sfxGain);
     punchOsc.start(now);
-    punchOsc.stop(now + 0.32);
-    trackOneShot(punchOsc, [punchGain]);
+    punchOsc.stop(now + 0.34);
+    trackOneShot(punchOsc, [punchG]);
 
-    // 4. Layered crackling metallic fuselage tear (saturated noise burst)
+    // 4. Layered crackling metallic fuselage crunch (soft-clipped white noise)
     const burst = ctx.createBufferSource();
     burst.buffer = whiteMonoBuffer;
     burst.loop = false;
 
     const burstFilter = ctx.createBiquadFilter();
     burstFilter.type = 'lowpass';
-    burstFilter.Q.value = 1.05;
-    burstFilter.frequency.setValueAtTime(4600, now);
-    burstFilter.frequency.exponentialRampToValueAtTime(540, now + 0.34);
-    burstFilter.frequency.exponentialRampToValueAtTime(175, now + 0.92);
+    burstFilter.Q.value = 1.0;
+    burstFilter.frequency.setValueAtTime(clampFreq(4200), now);
+    burstFilter.frequency.exponentialRampToValueAtTime(clampFreq(480), now + 0.36);
+    burstFilter.frequency.exponentialRampToValueAtTime(clampFreq(155), now + 1.02);
 
-    const shaper = ctx.createWaveShaper();
-    shaper.curve = crunchCurve;
-    shaper.oversample = 'none';
+    const shaper = maybeCreateWaveShaper(ctx, crunchCurve);
 
-    const burstGain = ctx.createGain();
-    burstGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    burstGain.gain.linearRampToValueAtTime(0.46, now + 0.006);
-    burstGain.gain.exponentialRampToValueAtTime(0.16, now + 0.22);
-    burstGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.96);
+    const burstG = ctx.createGain();
+    burstG.gain.setValueAtTime(MIN_EXP_GAIN, now);
+    rampParamLinear(burstG.gain, 0.48, now + 0.005);
+    rampParamExp(burstG.gain, 0.16, now + 0.24);
+    rampParamExp(burstG.gain, MIN_EXP_GAIN, now + 1.04);
 
     burst.connect(burstFilter);
-    burstFilter.connect(shaper);
-    shaper.connect(burstGain);
-    burstGain.connect(sfxGain);
+    if (shaper) {
+      burstFilter.connect(shaper);
+      shaper.connect(burstG);
+    } else {
+      burstFilter.connect(burstG);
+    }
+    burstG.connect(sfxGain);
 
-    burst.start(now, 0, 1.0);
-    burst.stop(now + 1.0);
-    trackOneShot(burst, [burstFilter, shaper, burstGain]);
+    burst.start(now, 0, 1.08);
+    burst.stop(now + 1.08);
+    trackOneShot(burst, shaper ? [burstFilter, shaper, burstG] : [burstFilter, burstG]);
 
-    // 4b. Secondary aluminum screech/tear layer
+    // 4b. Secondary aluminum fuselage tear layer
     const tear = ctx.createBufferSource();
     tear.buffer = pinkMonoBuffer;
     tear.loop = false;
 
     const tearFilter = ctx.createBiquadFilter();
     tearFilter.type = 'bandpass';
-    tearFilter.Q.value = 2.8;
-    tearFilter.frequency.setValueAtTime(1850, now + 0.01);
-    tearFilter.frequency.exponentialRampToValueAtTime(620, now + 0.62);
+    tearFilter.Q.value = 2.5;
+    tearFilter.frequency.setValueAtTime(clampFreq(1720), now + 0.01);
+    tearFilter.frequency.exponentialRampToValueAtTime(clampFreq(540), now + 0.68);
 
-    const tearShaper = ctx.createWaveShaper();
-    tearShaper.curve = roarCurve;
-    tearShaper.oversample = 'none';
+    const tearShaper = maybeCreateWaveShaper(ctx, roarCurve);
 
-    const tearGain = ctx.createGain();
-    tearGain.gain.setValueAtTime(MIN_EXP_GAIN, now + 0.01);
-    tearGain.gain.linearRampToValueAtTime(0.24, now + 0.025);
-    tearGain.gain.exponentialRampToValueAtTime(0.08, now + 0.28);
-    tearGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.68);
+    const tearG = ctx.createGain();
+    tearG.gain.setValueAtTime(MIN_EXP_GAIN, now + 0.01);
+    rampParamLinear(tearG.gain, 0.25, now + 0.025);
+    rampParamExp(tearG.gain, 0.08, now + 0.30);
+    rampParamExp(tearG.gain, MIN_EXP_GAIN, now + 0.74);
 
     tear.connect(tearFilter);
-    tearFilter.connect(tearShaper);
-    tearShaper.connect(tearGain);
-    tearGain.connect(sfxGain);
+    if (tearShaper) {
+      tearFilter.connect(tearShaper);
+      tearShaper.connect(tearG);
+    } else {
+      tearFilter.connect(tearG);
+    }
+    tearG.connect(sfxGain);
 
-    tear.start(now + 0.01, 0.15, 0.72);
-    tear.stop(now + 0.73);
-    trackOneShot(tear, [tearFilter, tearShaper, tearGain]);
+    tear.start(now + 0.01, 0.18, 0.78);
+    tear.stop(now + 0.79);
+    trackOneShot(tear, tearShaper ? [tearFilter, tearShaper, tearG] : [tearFilter, tearG]);
 
     // 5. Staggered metallic shatter / debris crackle (~0.02s .. ~0.95s)
     const shards = [
-      { delay: 0.022, freq: 2700, q: 3.4, dur: 0.14, gain: 0.19, offset: 0.08 },
-      { delay: 0.068, freq: 4100, q: 4.4, dur: 0.11, gain: 0.14, offset: 0.26 },
-      { delay: 0.130, freq: 1750, q: 3.8, dur: 0.16, gain: 0.13, offset: 0.51 },
-      { delay: 0.215, freq: 3350, q: 5.0, dur: 0.13, gain: 0.095, offset: 0.74 },
-      { delay: 0.320, freq: 2100, q: 4.6, dur: 0.18, gain: 0.075, offset: 0.92 },
-      { delay: 0.455, freq: 2950, q: 5.6, dur: 0.19, gain: 0.055, offset: 0.18 },
-      { delay: 0.610, freq: 1550, q: 5.2, dur: 0.22, gain: 0.038, offset: 0.42 },
-      { delay: 0.785, freq: 2450, q: 6.2, dur: 0.20, gain: 0.028, offset: 0.65 }
+      { delay: 0.022, freq: 2600, q: 3.3, dur: 0.14, gain: 0.19, offset: 0.08 },
+      { delay: 0.068, freq: 3850, q: 4.2, dur: 0.11, gain: 0.135, offset: 0.26 },
+      { delay: 0.135, freq: 1680, q: 3.7, dur: 0.17, gain: 0.13, offset: 0.51 },
+      { delay: 0.225, freq: 3150, q: 4.8, dur: 0.14, gain: 0.092, offset: 0.74 },
+      { delay: 0.340, freq: 1980, q: 4.5, dur: 0.18, gain: 0.072, offset: 0.92 },
+      { delay: 0.485, freq: 2780, q: 5.4, dur: 0.19, gain: 0.052, offset: 0.18 },
+      { delay: 0.640, freq: 1480, q: 5.0, dur: 0.22, gain: 0.036, offset: 0.42 },
+      { delay: 0.820, freq: 2300, q: 5.8, dur: 0.21, gain: 0.025, offset: 0.65 }
     ];
 
     for (let i = 0; i < shards.length; i++) {
@@ -1202,14 +1349,14 @@ export function createAudio() {
 
       const bp = ctx.createBiquadFilter();
       bp.type = 'bandpass';
-      bp.frequency.setValueAtTime(s.freq, t);
-      bp.frequency.exponentialRampToValueAtTime(s.freq * 0.66, t + s.dur);
+      bp.frequency.setValueAtTime(clampFreq(s.freq), t);
+      bp.frequency.exponentialRampToValueAtTime(clampFreq(s.freq * 0.64), t + s.dur);
       bp.Q.value = s.q;
 
       const g = ctx.createGain();
       g.gain.setValueAtTime(MIN_EXP_GAIN, t);
-      g.gain.linearRampToValueAtTime(s.gain, t + 0.005);
-      g.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, t + s.dur);
+      rampParamLinear(g.gain, s.gain, t + 0.005);
+      rampParamExp(g.gain, MIN_EXP_GAIN, t + s.dur);
 
       src.connect(bp);
       bp.connect(g);
@@ -1220,12 +1367,12 @@ export function createAudio() {
       trackOneShot(src, [bp, g]);
     }
 
-    // 6. Staggered ringing metallic debris pings (cinematic slow-mo shimmer)
+    // 6. Staggered ringing metallic debris pings (cinematic slow-mo pitch drift)
     const pings = [
-      { delay: 0.012, freq: 640, endFreq: 470, gain: 0.095, dur: 0.56, type: 'triangle' },
-      { delay: 0.085, freq: 1120, endFreq: 860, gain: 0.064, dur: 0.48, type: 'sine' },
-      { delay: 0.210, freq: 1690, endFreq: 1320, gain: 0.044, dur: 0.44, type: 'sine' },
-      { delay: 0.370, freq: 2380, endFreq: 1890, gain: 0.028, dur: 0.38, type: 'triangle' }
+      { delay: 0.012, freq: 610, endFreq: 430, gain: 0.09, dur: 0.60, type: 'triangle' },
+      { delay: 0.090, freq: 1080, endFreq: 790, gain: 0.058, dur: 0.52, type: 'sine' },
+      { delay: 0.220, freq: 1620, endFreq: 1210, gain: 0.04, dur: 0.46, type: 'sine' },
+      { delay: 0.390, freq: 2180, endFreq: 1680, gain: 0.024, dur: 0.40, type: 'triangle' }
     ];
 
     for (let i = 0; i < pings.length; i++) {
@@ -1234,12 +1381,12 @@ export function createAudio() {
       const osc = ctx.createOscillator();
       const g = ctx.createGain();
       osc.type = p.type;
-      osc.frequency.setValueAtTime(p.freq, t);
-      osc.frequency.exponentialRampToValueAtTime(p.endFreq, t + p.dur);
+      osc.frequency.setValueAtTime(clampFreq(p.freq), t);
+      osc.frequency.exponentialRampToValueAtTime(clampFreq(p.endFreq), t + p.dur);
 
       g.gain.setValueAtTime(MIN_EXP_GAIN, t);
-      g.gain.linearRampToValueAtTime(p.gain, t + 0.006);
-      g.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, t + p.dur);
+      rampParamLinear(g.gain, p.gain, t + 0.006);
+      rampParamExp(g.gain, MIN_EXP_GAIN, t + p.dur);
 
       osc.connect(g);
       g.connect(sfxGain);
@@ -1248,522 +1395,62 @@ export function createAudio() {
       trackOneShot(osc, [g]);
     }
 
-    // 7. Wide rushing ocean splash spray (~1.55s rich stereo decaying tail)
+    // 7. Wide rushing stereo ocean splash spray (~1.88s rich decaying tail)
     const splash = ctx.createBufferSource();
     splash.buffer = pinkStereoBuffer;
     splash.loop = false;
 
     const splashHp = ctx.createBiquadFilter();
     splashHp.type = 'highpass';
-    splashHp.frequency.value = 240;
+    splashHp.frequency.value = clampFreq(220);
     splashHp.Q.value = 0.7;
 
     const splashLp = ctx.createBiquadFilter();
     splashLp.type = 'lowpass';
     splashLp.Q.value = 0.8;
-    splashLp.frequency.setValueAtTime(Math.min(5400, maxSafeFreq), now + 0.03);
-    splashLp.frequency.exponentialRampToValueAtTime(1150, now + 0.85);
-    splashLp.frequency.exponentialRampToValueAtTime(520, now + 1.52);
+    splashLp.frequency.setValueAtTime(clampFreq(4800), now + 0.03);
+    splashLp.frequency.exponentialRampToValueAtTime(clampFreq(960), now + 0.96);
+    splashLp.frequency.exponentialRampToValueAtTime(clampFreq(420), now + 1.84);
 
-    const splashGain = ctx.createGain();
-    splashGain.gain.setValueAtTime(MIN_EXP_GAIN, now + 0.03);
-    splashGain.gain.linearRampToValueAtTime(0.32, now + 0.14);
-    splashGain.gain.exponentialRampToValueAtTime(0.11, now + 0.68);
-    splashGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 1.54);
+    const splashG = ctx.createGain();
+    splashG.gain.setValueAtTime(MIN_EXP_GAIN, now + 0.03);
+    rampParamLinear(splashG.gain, 0.34, now + 0.14);
+    rampParamExp(splashG.gain, 0.11, now + 0.78);
+    rampParamExp(splashG.gain, MIN_EXP_GAIN, now + 1.86);
 
     splash.connect(splashHp);
     splashHp.connect(splashLp);
-    splashLp.connect(splashGain);
-    splashGain.connect(sfxGain);
+    splashLp.connect(splashG);
+    splashG.connect(sfxGain);
 
-    splash.start(now + 0.03, 0.1, 1.54);
-    splash.stop(now + 1.57);
-    trackOneShot(splash, [splashHp, splashLp, splashGain]);
+    splash.start(now + 0.03, 0.1, 1.86);
+    splash.stop(now + 1.90);
+    trackOneShot(splash, [splashHp, splashLp, splashG]);
 
-    // 7b. Low foamy ocean surge body
+    // 7b. Low foamy ocean water surge body
     const surge = ctx.createBufferSource();
     surge.buffer = pinkMonoBuffer;
     surge.loop = false;
 
     const surgeFilter = ctx.createBiquadFilter();
     surgeFilter.type = 'bandpass';
-    surgeFilter.Q.value = 0.8;
-    surgeFilter.frequency.setValueAtTime(620, now + 0.05);
-    surgeFilter.frequency.exponentialRampToValueAtTime(190, now + 1.48);
+    surgeFilter.Q.value = 0.78;
+    surgeFilter.frequency.setValueAtTime(clampFreq(560), now + 0.06);
+    surgeFilter.frequency.exponentialRampToValueAtTime(clampFreq(165), now + 1.78);
 
-    const surgeGain = ctx.createGain();
-    surgeGain.gain.setValueAtTime(MIN_EXP_GAIN, now + 0.05);
-    surgeGain.gain.linearRampToValueAtTime(0.22, now + 0.16);
-    surgeGain.gain.exponentialRampToValueAtTime(0.08, now + 0.72);
-    surgeGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 1.50);
+    const surgeG = ctx.createGain();
+    surgeG.gain.setValueAtTime(MIN_EXP_GAIN, now + 0.06);
+    rampParamLinear(surgeG.gain, 0.24, now + 0.18);
+    rampParamExp(surgeG.gain, 0.085, now + 0.84);
+    rampParamExp(surgeG.gain, MIN_EXP_GAIN, now + 1.80);
 
     surge.connect(surgeFilter);
-    surgeFilter.connect(surgeGain);
-    surgeGain.connect(sfxGain);
-
-    surge.start(now + 0.05, 0.3, 1.48);
-    surge.stop(now + 1.53);
-    trackOneShot(surge, [surgeFilter, surgeGain]);
-  }
-
-  /**
-   * Brief crisp high-tech radar lock-on chirp (~0.09s).
-   * Dual-pip 1480Hz -> 1960Hz, rate-limited so continuous target tracking never spams.
-   */
-  function playLockTone() {
-    if (disposed || !ctx || !sfxGain || muted) return;
-
-    const now = ctx.currentTime;
-    if (now >= lastLockToneTime && now - lastLockToneTime < LOCK_TONE_COOLDOWN) {
-      return;
-    }
-    lastLockToneTime = now;
-
-    // Gentle lowpass keeps the radar chirp sleek and crisp on phone speakers
-    const lp = ctx.createBiquadFilter();
-    lp.type = 'lowpass';
-    lp.frequency.value = Math.min(4400, maxSafeFreq);
-    lp.Q.value = 0.8;
-
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    gain.gain.linearRampToValueAtTime(0.115, now + 0.004);
-    gain.gain.exponentialRampToValueAtTime(0.025, now + 0.036);
-    gain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.043);
-    gain.gain.linearRampToValueAtTime(0.135, now + 0.050);
-    gain.gain.exponentialRampToValueAtTime(0.045, now + 0.078);
-    gain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.094);
-
-    // Primary crisp sine dual-pip: 1480Hz -> 1960Hz
-    const tone = ctx.createOscillator();
-    tone.type = 'sine';
-    tone.frequency.setValueAtTime(1480, now);
-    tone.frequency.setValueAtTime(1480, now + 0.044);
-    tone.frequency.setValueAtTime(1960, now + 0.046);
-
-    // Subtle harmonic edge for avionics bite
-    const overtone = ctx.createOscillator();
-    const overGain = ctx.createGain();
-    overtone.type = 'triangle';
-    overtone.frequency.setValueAtTime(2960, now);
-    overtone.frequency.setValueAtTime(3920, now + 0.046);
-    overGain.gain.value = 0.16;
-
-    tone.connect(lp);
-    overtone.connect(overGain);
-    overGain.connect(lp);
-    lp.connect(gain);
-    gain.connect(sfxGain);
-
-    tone.start(now);
-    overtone.start(now);
-    tone.stop(now + 0.098);
-    overtone.stop(now + 0.098);
-    trackOneShot(tone, [overGain, lp, gain]);
-    trackOneShot(overtone);
-  }
-
-  /**
-   * Punchy supersonic missile ignition whoosh + brief sizzling thrust hiss (~0.42s).
-   * Warmly filtered for zero ear fatigue even during rapid salvos.
-   */
-  function playMissileLaunch() {
-    if (disposed || !ctx || !sfxGain || muted) return;
-
-    const now = ctx.currentTime;
-    if (now >= lastMissileTime && now - lastMissileTime < MISSILE_COOLDOWN) {
-      return;
-    }
-    lastMissileTime = now;
-
-    const pitchVar = 0.96 + Math.random() * 0.08;
-
-    // 1. Punchy launch tube ignition thump (240Hz -> 62Hz)
-    const thump = ctx.createOscillator();
-    const thumpGain = ctx.createGain();
-    thump.type = 'sine';
-    thump.frequency.setValueAtTime(240 * pitchVar, now);
-    thump.frequency.exponentialRampToValueAtTime(62, now + 0.15);
-
-    thumpGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    thumpGain.gain.linearRampToValueAtTime(0.28, now + 0.004);
-    thumpGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.18);
-
-    thump.connect(thumpGain);
-    thumpGain.connect(sfxGain);
-    thump.start(now);
-    thump.stop(now + 0.20);
-    trackOneShot(thump, [thumpGain]);
-
-    // 2. Supersonic rocket whoosh
-    const whoosh = ctx.createBufferSource();
-    whoosh.buffer = pinkMonoBuffer;
-    whoosh.loop = false;
-
-    const whooshBp = ctx.createBiquadFilter();
-    whooshBp.type = 'bandpass';
-    whooshBp.Q.value = 1.35;
-    whooshBp.frequency.setValueAtTime(380 * pitchVar, now);
-    whooshBp.frequency.exponentialRampToValueAtTime(Math.min(3100 * pitchVar, maxSafeFreq), now + 0.065);
-    whooshBp.frequency.exponentialRampToValueAtTime(860, now + 0.39);
-
-    const whooshGain = ctx.createGain();
-    whooshGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    whooshGain.gain.linearRampToValueAtTime(0.27, now + 0.030);
-    whooshGain.gain.exponentialRampToValueAtTime(0.095, now + 0.18);
-    whooshGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.41);
-
-    whoosh.connect(whooshBp);
-    whooshBp.connect(whooshGain);
-    whooshGain.connect(sfxGain);
-
-    whoosh.start(now, 0.05, 0.42);
-    whoosh.stop(now + 0.42);
-    trackOneShot(whoosh, [whooshBp, whooshGain]);
-
-    // 3. Brief sizzling solid-fuel thrust hiss (soft-clipped & lowpass-capped)
-    const hiss = ctx.createBufferSource();
-    hiss.buffer = whiteMonoBuffer;
-    hiss.loop = false;
-
-    const hissBp = ctx.createBiquadFilter();
-    hissBp.type = 'bandpass';
-    hissBp.Q.value = 1.05;
-    hissBp.frequency.setValueAtTime(Math.min(3500 * pitchVar, maxSafeFreq), now);
-    hissBp.frequency.exponentialRampToValueAtTime(1950, now + 0.38);
-
-    const hissLp = ctx.createBiquadFilter();
-    hissLp.type = 'lowpass';
-    hissLp.frequency.value = Math.min(5400, maxSafeFreq);
-    hissLp.Q.value = 0.7;
-
-    const hissShaper = ctx.createWaveShaper();
-    hissShaper.curve = roarCurve;
-    hissShaper.oversample = 'none';
-
-    const hissGain = ctx.createGain();
-    hissGain.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    hissGain.gain.linearRampToValueAtTime(0.125, now + 0.022);
-    hissGain.gain.exponentialRampToValueAtTime(0.048, now + 0.19);
-    hissGain.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.42);
-
-    hiss.connect(hissBp);
-    hissBp.connect(hissLp);
-    hissLp.connect(hissShaper);
-    hissShaper.connect(hissGain);
-    hissGain.connect(sfxGain);
-
-    hiss.start(now, 0.0, 0.42);
-    hiss.stop(now + 0.43);
-    trackOneShot(hiss, [hissBp, hissLp, hissShaper, hissGain]);
-  }
-
-  /**
-   * Enemy destruction blast:
-   *  - isShip = true: deep booming naval detonation, rolling low rumble & ocean splash plume.
-   *  - isShip = false: tighter snappy airborne fireball crack & debris snap.
-   */
-  function playEnemyExplosion(isShip = false) {
-    if (disposed || !ctx || !sfxGain || muted) return;
-
-    const now = ctx.currentTime;
-    if (now >= lastEnemyExplosionTime && now - lastEnemyExplosionTime < EXPLOSION_COOLDOWN) {
-      return;
-    }
-    lastEnemyExplosionTime = now;
-
-    const ship = Boolean(isShip);
-    const pitchVar = 0.94 + Math.random() * 0.12;
-
-    if (ship) {
-      // 1. Deep booming sub-bass shockwave (98Hz -> 24Hz)
-      const subOsc = ctx.createOscillator();
-      const subG = ctx.createGain();
-      subOsc.type = 'sine';
-      subOsc.frequency.setValueAtTime(98 * pitchVar, now);
-      subOsc.frequency.exponentialRampToValueAtTime(24, now + 0.78);
-
-      subG.gain.setValueAtTime(MIN_EXP_GAIN, now);
-      subG.gain.linearRampToValueAtTime(0.56, now + 0.008);
-      subG.gain.exponentialRampToValueAtTime(0.20, now + 0.28);
-      subG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 1.02);
-
-      subOsc.connect(subG);
-      subG.connect(sfxGain);
-      subOsc.start(now);
-      subOsc.stop(now + 1.06);
-      trackOneShot(subOsc, [subG]);
-
-      // 2. Naval hull concussion thump (reads cleanly on mobile speakers)
-      const punch = ctx.createOscillator();
-      const punchG = ctx.createGain();
-      punch.type = 'triangle';
-      punch.frequency.setValueAtTime(165 * pitchVar, now);
-      punch.frequency.exponentialRampToValueAtTime(42, now + 0.30);
-
-      punchG.gain.setValueAtTime(MIN_EXP_GAIN, now);
-      punchG.gain.linearRampToValueAtTime(0.35, now + 0.006);
-      punchG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.36);
-
-      punch.connect(punchG);
-      punchG.connect(sfxGain);
-      punch.start(now);
-      punch.stop(now + 0.38);
-      trackOneShot(punch, [punchG]);
-
-      // 3. Fiery broad blast burst (warmly saturated)
-      const blast = ctx.createBufferSource();
-      blast.buffer = whiteMonoBuffer;
-      blast.loop = false;
-
-      const blastLp = ctx.createBiquadFilter();
-      blastLp.type = 'lowpass';
-      blastLp.Q.value = 0.9;
-      blastLp.frequency.setValueAtTime(Math.min(2800, maxSafeFreq), now);
-      blastLp.frequency.exponentialRampToValueAtTime(480, now + 0.28);
-      blastLp.frequency.exponentialRampToValueAtTime(165, now + 0.78);
-
-      const blastShaper = ctx.createWaveShaper();
-      blastShaper.curve = crunchCurve;
-      blastShaper.oversample = 'none';
-
-      const blastG = ctx.createGain();
-      blastG.gain.setValueAtTime(MIN_EXP_GAIN, now);
-      blastG.gain.linearRampToValueAtTime(0.36, now + 0.008);
-      blastG.gain.exponentialRampToValueAtTime(0.14, now + 0.26);
-      blastG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.80);
-
-      blast.connect(blastLp);
-      blastLp.connect(blastShaper);
-      blastShaper.connect(blastG);
-      blastG.connect(sfxGain);
-      blast.start(now, 0.0, 0.82);
-      blast.stop(now + 0.84);
-      trackOneShot(blast, [blastLp, blastShaper, blastG]);
-
-      // 4. Distant rolling naval rumble
-      const rumble = ctx.createBufferSource();
-      rumble.buffer = pinkMonoBuffer;
-      rumble.loop = false;
-
-      const rumbleLp = ctx.createBiquadFilter();
-      rumbleLp.type = 'lowpass';
-      rumbleLp.Q.value = 0.75;
-      rumbleLp.frequency.setValueAtTime(420, now + 0.02);
-      rumbleLp.frequency.exponentialRampToValueAtTime(130, now + 1.12);
-
-      const rumbleG = ctx.createGain();
-      rumbleG.gain.setValueAtTime(MIN_EXP_GAIN, now + 0.02);
-      rumbleG.gain.linearRampToValueAtTime(0.28, now + 0.11);
-      rumbleG.gain.exponentialRampToValueAtTime(0.10, now + 0.56);
-      rumbleG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 1.16);
-
-      rumble.connect(rumbleLp);
-      rumbleLp.connect(rumbleG);
-      rumbleG.connect(sfxGain);
-      rumble.start(now + 0.02, 0.12, 1.18);
-      rumble.stop(now + 1.20);
-      trackOneShot(rumble, [rumbleLp, rumbleG]);
-
-      // 5. Wide ocean water splash plume
-      const splash = ctx.createBufferSource();
-      splash.buffer = pinkStereoBuffer;
-      splash.loop = false;
-
-      const splashHp = ctx.createBiquadFilter();
-      splashHp.type = 'highpass';
-      splashHp.frequency.value = 280;
-      splashHp.Q.value = 0.7;
-
-      const splashLp = ctx.createBiquadFilter();
-      splashLp.type = 'lowpass';
-      splashLp.Q.value = 0.75;
-      splashLp.frequency.setValueAtTime(Math.min(3900, maxSafeFreq), now + 0.04);
-      splashLp.frequency.exponentialRampToValueAtTime(980, now + 0.65);
-      splashLp.frequency.exponentialRampToValueAtTime(520, now + 1.24);
-
-      const splashG = ctx.createGain();
-      splashG.gain.setValueAtTime(MIN_EXP_GAIN, now + 0.04);
-      splashG.gain.linearRampToValueAtTime(0.24, now + 0.16);
-      splashG.gain.exponentialRampToValueAtTime(0.085, now + 0.62);
-      splashG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 1.26);
-
-      splash.connect(splashHp);
-      splashHp.connect(splashLp);
-      splashLp.connect(splashG);
-      splashG.connect(sfxGain);
-      splash.start(now + 0.04, 0.08, 1.28);
-      splash.stop(now + 1.30);
-      trackOneShot(splash, [splashHp, splashLp, splashG]);
-    } else {
-      // Fighter fireball: tighter snappy crack & punch
-      // 1. Compact sub boom (118Hz -> 36Hz)
-      const subOsc = ctx.createOscillator();
-      const subG = ctx.createGain();
-      subOsc.type = 'sine';
-      subOsc.frequency.setValueAtTime(118 * pitchVar, now);
-      subOsc.frequency.exponentialRampToValueAtTime(36, now + 0.34);
-
-      subG.gain.setValueAtTime(MIN_EXP_GAIN, now);
-      subG.gain.linearRampToValueAtTime(0.38, now + 0.004);
-      subG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.39);
-
-      subOsc.connect(subG);
-      subG.connect(sfxGain);
-      subOsc.start(now);
-      subOsc.stop(now + 0.42);
-      trackOneShot(subOsc, [subG]);
-
-      // 2. Crisp mid-low detonation punch
-      const punch = ctx.createOscillator();
-      const punchG = ctx.createGain();
-      punch.type = 'triangle';
-      punch.frequency.setValueAtTime(215 * pitchVar, now);
-      punch.frequency.exponentialRampToValueAtTime(52, now + 0.19);
-
-      punchG.gain.setValueAtTime(MIN_EXP_GAIN, now);
-      punchG.gain.linearRampToValueAtTime(0.33, now + 0.003);
-      punchG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.23);
-
-      punch.connect(punchG);
-      punchG.connect(sfxGain);
-      punch.start(now);
-      punch.stop(now + 0.25);
-      trackOneShot(punch, [punchG]);
-
-      // 3. Snappy fireball crack
-      const crack = ctx.createBufferSource();
-      crack.buffer = whiteMonoBuffer;
-      crack.loop = false;
-
-      const crackBp = ctx.createBiquadFilter();
-      crackBp.type = 'bandpass';
-      crackBp.Q.value = 0.95;
-      crackBp.frequency.setValueAtTime(Math.min(2500 * pitchVar, maxSafeFreq), now);
-      crackBp.frequency.exponentialRampToValueAtTime(680, now + 0.32);
-
-      const crackShaper = ctx.createWaveShaper();
-      crackShaper.curve = crunchCurve;
-      crackShaper.oversample = 'none';
-
-      const crackG = ctx.createGain();
-      crackG.gain.setValueAtTime(MIN_EXP_GAIN, now);
-      crackG.gain.linearRampToValueAtTime(0.34, now + 0.003);
-      crackG.gain.exponentialRampToValueAtTime(0.11, now + 0.11);
-      crackG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.34);
-
-      crack.connect(crackBp);
-      crackBp.connect(crackShaper);
-      crackShaper.connect(crackG);
-      crackG.connect(sfxGain);
-      crack.start(now, 0.05, 0.36);
-      crack.stop(now + 0.38);
-      trackOneShot(crack, [crackBp, crackShaper, crackG]);
-
-      // 4. Short airborne debris snap
-      const snap = ctx.createBufferSource();
-      snap.buffer = pinkMonoBuffer;
-      snap.loop = false;
-
-      const snapBp = ctx.createBiquadFilter();
-      snapBp.type = 'bandpass';
-      snapBp.Q.value = 2.0;
-      snapBp.frequency.setValueAtTime(1650 * pitchVar, now + 0.015);
-      snapBp.frequency.exponentialRampToValueAtTime(520, now + 0.42);
-
-      const snapG = ctx.createGain();
-      snapG.gain.setValueAtTime(MIN_EXP_GAIN, now + 0.015);
-      snapG.gain.linearRampToValueAtTime(0.16, now + 0.025);
-      snapG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.45);
-
-      snap.connect(snapBp);
-      snapBp.connect(snapG);
-      snapG.connect(sfxGain);
-      snap.start(now + 0.015, 0.22, 0.46);
-      snap.stop(now + 0.48);
-      trackOneShot(snap, [snapBp, snapG]);
-    }
-  }
-
-  /**
-   * Crisp metallic flak impact thud + tiny cockpit warning beep when the player jet takes damage.
-   */
-  function playHitDamage() {
-    if (disposed || !ctx || !sfxGain || muted) return;
-
-    const now = ctx.currentTime;
-    if (now >= lastHitDamageTime && now - lastHitDamageTime < HIT_DAMAGE_COOLDOWN) {
-      return;
-    }
-    lastHitDamageTime = now;
-
-    // 1. Crisp metallic flak impact thud
-    const thud = ctx.createOscillator();
-    const thudG = ctx.createGain();
-    thud.type = 'triangle';
-    thud.frequency.setValueAtTime(260, now);
-    thud.frequency.exponentialRampToValueAtTime(58, now + 0.13);
-
-    thudG.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    thudG.gain.linearRampToValueAtTime(0.34, now + 0.002);
-    thudG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.15);
-
-    thud.connect(thudG);
-    thudG.connect(sfxGain);
-    thud.start(now);
-    thud.stop(now + 0.17);
-    trackOneShot(thud, [thudG]);
-
-    // 2. Short hull shrapnel / metallic clang burst
-    const clang = ctx.createBufferSource();
-    clang.buffer = whiteMonoBuffer;
-    clang.loop = false;
-
-    const clangBp = ctx.createBiquadFilter();
-    clangBp.type = 'bandpass';
-    clangBp.Q.value = 2.4;
-    clangBp.frequency.setValueAtTime(2200, now);
-    clangBp.frequency.exponentialRampToValueAtTime(860, now + 0.13);
-
-    const clangShaper = ctx.createWaveShaper();
-    clangShaper.curve = crunchCurve;
-    clangShaper.oversample = 'none';
-
-    const clangG = ctx.createGain();
-    clangG.gain.setValueAtTime(MIN_EXP_GAIN, now);
-    clangG.gain.linearRampToValueAtTime(0.22, now + 0.003);
-    clangG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.14);
-
-    clang.connect(clangBp);
-    clangBp.connect(clangShaper);
-    clangShaper.connect(clangG);
-    clangG.connect(sfxGain);
-    clang.start(now, 0.10, 0.16);
-    clang.stop(now + 0.18);
-    trackOneShot(clang, [clangBp, clangShaper, clangG]);
-
-    // 3. Tiny cockpit warning beep
-    const beep = ctx.createOscillator();
-    const beepLp = ctx.createBiquadFilter();
-    const beepG = ctx.createGain();
-    beep.type = 'sine';
-    beep.frequency.setValueAtTime(1040, now + 0.022);
-    beep.frequency.exponentialRampToValueAtTime(880, now + 0.115);
-
-    beepLp.type = 'lowpass';
-    beepLp.frequency.value = Math.min(3200, maxSafeFreq);
-    beepLp.Q.value = 0.7;
-
-    beepG.gain.setValueAtTime(MIN_EXP_GAIN, now + 0.022);
-    beepG.gain.linearRampToValueAtTime(0.095, now + 0.028);
-    beepG.gain.exponentialRampToValueAtTime(MIN_EXP_GAIN, now + 0.125);
-
-    beep.connect(beepLp);
-    beepLp.connect(beepG);
-    beepG.connect(sfxGain);
-    beep.start(now + 0.022);
-    beep.stop(now + 0.135);
-    trackOneShot(beep, [beepLp, beepG]);
+    surgeFilter.connect(surgeG);
+    surgeG.connect(sfxGain);
+
+    surge.start(now + 0.06, 0.25, 1.80);
+    surge.stop(now + 1.86);
+    trackOneShot(surge, [surgeFilter, surgeG]);
   }
 
   function setMuted(nextMuted) {
@@ -1826,8 +1513,8 @@ export function createAudio() {
       jetRoarFilter,
       jetRoarShaper,
       jetRoarGain,
-      jetHissFilter,
-      jetHissGain,
+      jetWashFilter,
+      jetWashGain,
       flutterLfo,
       flutterGain,
       burnLfo,
@@ -1836,12 +1523,16 @@ export function createAudio() {
       windHighpass,
       windFilter,
       windBedGain,
+      bankBuffetFilter,
+      bankBuffetGain,
       bankRushFilter,
       bankRushGain,
       canyonFilterA,
       canyonGainA,
+      canyonPannerA,
       canyonFilterB,
       canyonGainB,
+      canyonPannerB,
       windLfo,
       windLfoGain,
       engineGain,
@@ -1870,10 +1561,7 @@ export function createAudio() {
       }
     }
 
-    lastLockToneTime = -Infinity;
-    lastMissileTime = -Infinity;
-    lastEnemyExplosionTime = -Infinity;
-    lastHitDamageTime = -Infinity;
+    resetWallTracking();
 
     pinkStereoBuffer = null;
     pinkMonoBuffer = null;
@@ -1908,8 +1596,8 @@ export function createAudio() {
     jetRoarFilter = null;
     jetRoarShaper = null;
     jetRoarGain = null;
-    jetHissFilter = null;
-    jetHissGain = null;
+    jetWashFilter = null;
+    jetWashGain = null;
     flutterLfo = null;
     flutterGain = null;
     burnLfo = null;
@@ -1918,12 +1606,16 @@ export function createAudio() {
     windHighpass = null;
     windFilter = null;
     windBedGain = null;
+    bankBuffetFilter = null;
+    bankBuffetGain = null;
     bankRushFilter = null;
     bankRushGain = null;
     canyonFilterA = null;
     canyonGainA = null;
+    canyonPannerA = null;
     canyonFilterB = null;
     canyonGainB = null;
+    canyonPannerB = null;
     windLfo = null;
     windLfoGain = null;
   }
@@ -1935,10 +1627,6 @@ export function createAudio() {
     playStart,
     playBiomeShift,
     playCollision,
-    playLockTone,
-    playMissileLaunch,
-    playEnemyExplosion,
-    playHitDamage,
     setMuted,
     isMuted,
     dispose

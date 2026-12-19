@@ -2,7 +2,7 @@ import { WORLD } from './config.js';
 import { getBiomeBlendState } from './biomes.js';
 
 /**
- * Arc-length parameterized wide open ocean archipelago track scaled for 900 m/s.
+ * Arc-length parameterized sweeping coastal channel track tuned for 900 m/s flight.
  *
  * Sign convention (right-handed Three.js Y-up, forward = -Z at s = 0):
  *   - Tangent   T = normalize(dx/ds, 0, dz/ds)  -> (0, 0, -1) at s = 0
@@ -14,8 +14,8 @@ import { getBiomeBlendState } from './biomes.js';
  */
 
 const STEP = 16.0; // Arc-length sample resolution (meters) — 131 km initial buffer
-const MAX_SLOPE = 0.45; // |dx/ds| <= 0.45 for sweeping open-ocean sightlines
-const MAX_HALF_WIDTH = 215;
+const MAX_SLOPE = 0.45; // |dx/ds| <= 0.45 for sweeping coastal sightlines
+const MAX_HALF_WIDTH = 192;
 const INITIAL_CAPACITY = 8192; // Pre-allocated ~131 km, grows cleanly if surpassed
 
 function mulberry32(seed) {
@@ -50,44 +50,43 @@ function buildCurveParams(seed) {
   const p = (idx) => rand() * Math.PI * 2 + idx * 0.7;
 
   return {
-    // Long sweeping ocean arcs scaled for 900 m/s so |k| stays comfortably <= 0.0011
-    f1: 0.00032 + rand() * 0.00008,
+    // Sweeping coastal arcs scaled for 900 m/s carving with thrilling banking feel
+    f1: 0.00034 + rand() * 0.00009,
     p1: p(1),
-    f2: 0.00064 + rand() * 0.00014,
+    f2: 0.00068 + rand() * 0.00014,
     p2: p(2),
-    f3: 0.00108 + rand() * 0.00022,
+    f3: 0.00112 + rand() * 0.00022,
     p3: p(3),
-    f4: 0.00168 + rand() * 0.00028,
+    f4: 0.00172 + rand() * 0.00026,
     p4: p(4),
-    f5: 0.00225 + rand() * 0.00035,
+    f5: 0.00228 + rand() * 0.00032,
     p5: p(5),
-    fW1: 0.00048 + rand() * 0.00012,
+    fW1: 0.00050 + rand() * 0.00012,
     pW1: p(6),
-    fW2: 0.00115 + rand() * 0.00024,
+    fW2: 0.00118 + rand() * 0.00024,
     pW2: p(7),
     sign: rand() > 0.5 ? 1 : -1
   };
 }
 
 /**
- * Target lateral heading slope dx/ds (bounded within [-0.45, 0.45], gentle |k| <= 0.0011).
- * Opens straight ahead with a subtle graceful curve in the far distance so warships,
- * fighters, and sunlit tropical islands fill the center vista immediately.
+ * Target lateral heading slope dx/ds (bounded within [-0.45, 0.45]).
+ * Opens with a clean sunlit straightaway bending gracefully along distant headlands.
  */
 function evalRawHeadingSlope(s, params) {
-  const intro = smoothstep(380, 2200, s);
-  const ramp = 0.68 + 0.32 * smoothstep(1500, 38000, s);
+  const intro = smoothstep(380, 2100, s);
+  const ramp = 0.70 + 0.30 * smoothstep(1500, 38000, s);
 
-  // Subtle distant opener curve visible along the horizon
-  const openerSweep = Math.sin(s * 0.00072) * smoothstep(500, 1800, s) * 0.14;
+  // Graceful distant opener bend framing sunlit headlands ahead
+  const openerSweep = Math.sin(s * 0.00074) * smoothstep(480, 1750, s) * 0.16;
 
-  // Non-repeating sum of gentle sweeping archipelago arcs
-  const c1 = Math.sin(s * params.f1 + params.p1) * 0.24;
-  const c2 = Math.sin(s * params.f2 + params.p2) * 0.18;
-  const c3 = Math.sin(s * params.f3 + params.p3) * 0.12;
-  const c4 = Math.sin(s * params.f4 + params.p4) * 0.065;
+  // Non-repeating sum of sweeping coastal arcs
+  const c1 = Math.sin(s * params.f1 + params.p1) * 0.25;
+  const c2 = Math.sin(s * params.f2 + params.p2) * 0.19;
+  const c3 = Math.sin(s * params.f3 + params.p3) * 0.13;
+  const c4 = Math.sin(s * params.f4 + params.p4) * 0.07;
   const env = 0.5 + 0.5 * Math.sin(s * 0.00021 + params.p5);
-  const c5 = Math.sin(s * params.f5 + params.p5) * 0.045 * env;
+  const c5 = Math.sin(s * params.f5 + params.p5) * 0.048 * env;
 
   const combined = (openerSweep + (c1 + c2 + c3 + c4 + c5) * intro) * ramp * params.sign;
 
@@ -100,8 +99,8 @@ function evalRawHeadingSlope(s, params) {
 }
 
 /**
- * Navigable open-ocean channel half-width at arc length `s`.
- * Wide scenic archipelago bays (195..215m), gently breathing between 135..215m.
+ * Navigable scenic coastal channel half-width at arc length `s`.
+ * Anchored on WORLD.BASE_HALF_WIDTH (162m) down to WORLD.MIN_HALF_WIDTH (118m).
  */
 function evalHalfWidth(s, params) {
   const base = WORLD.BASE_HALF_WIDTH;
@@ -110,15 +109,15 @@ function evalHalfWidth(s, params) {
   if (s <= 0) return clamp(base + 12, minW, MAX_HALF_WIDTH);
 
   const introBlend = smoothstep(1400, 6500, s);
-  const progressTighten = smoothstep(4500, 85000, s) * 32;
+  const progressTighten = smoothstep(4500, 85000, s) * 28;
 
   const breathe =
-    Math.sin(s * params.fW1 + params.pW1) * 16 +
-    Math.sin(s * params.fW2 + params.pW2) * 9;
+    Math.sin(s * params.fW1 + params.pW1) * 14 +
+    Math.sin(s * params.fW2 + params.pW2) * 8;
 
   const mod = s % WORLD.BIOME_LENGTH;
   const dPortal = Math.min(mod, WORLD.BIOME_LENGTH - mod);
-  const portalWiden = s > 1800 ? (1 - smoothstep(0, 560, dPortal)) * 18 : 0;
+  const portalWiden = s > 1800 ? (1 - smoothstep(0, 560, dPortal)) * 16 : 0;
 
   const raw =
     base +
